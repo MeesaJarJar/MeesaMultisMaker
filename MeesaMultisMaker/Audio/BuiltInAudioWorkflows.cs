@@ -61,6 +61,9 @@ namespace MeesaMultisMaker.Audio
         public const double REPROMPT_MIN_P = 0.05;
         public const double REPROMPT_REPETITION_PENALTY = 1.05;
 
+        /// <summary>Config-bound reprompt length (AppConfig.RepromptMaxLength, const as fallback).</summary>
+        internal static int EffectiveRepromptMaxLength { get { return AppConfig.EffectiveRepromptMax(REPROMPT_MAX_LENGTH); } }
+
         private const string PromptTemplate38 =
             "SYSTEM_PROMPTS\n\nInput: USER_INPUT\nTarget audio length: AUDIO_LENGTH seconds.\nOutput:";
 
@@ -279,7 +282,7 @@ namespace MeesaMultisMaker.Audio
                 "    \"inputs\": {\n" +
                 "      \"clip\": [\"sg52_29\", 0],\n" +
                 "      \"prompt\": [\"sg52_40\", 0],\n" +
-                "      \"max_length\": " + REPROMPT_MAX_LENGTH.ToString(inv) + ",\n" +
+                "      \"max_length\": " + EffectiveRepromptMaxLength.ToString(inv) + ",\n" +
                 "      \"sampling_mode\": \"on\",\n" +
                 "      \"sampling_mode.temperature\": " + REPROMPT_TEMPERATURE.ToString(inv) + ",\n" +
                 "      \"sampling_mode.top_k\": " + REPROMPT_TOP_K.ToString(inv) + ",\n" +
@@ -390,8 +393,8 @@ namespace MeesaMultisMaker.Audio
             if (string.IsNullOrEmpty(language)) language = DEFAULT_LANGUAGE;
             if (string.IsNullOrEmpty(refAudioServerName)) refAudioServerName = DEFAULT_REF_AUDIO;
             if (seed < 0) seed = RandomSeed();
-            if (maxNewTokens < 1) maxNewTokens = DEFAULT_MAX_NEW_TOKENS;
-            if (refAudioMaxSeconds < 1) refAudioMaxSeconds = DEFAULT_REF_AUDIO_MAX_SECONDS;
+            if (maxNewTokens < 1) maxNewTokens = AppConfig.EffectiveMaxNewTokens(DEFAULT_MAX_NEW_TOKENS);
+            if (refAudioMaxSeconds < 1) refAudioMaxSeconds = AppConfig.EffectiveRefAudioMaxSeconds(DEFAULT_REF_AUDIO_MAX_SECONDS);
 
             var inv = CultureInfo.InvariantCulture;
             string t = EscapeJson(text);

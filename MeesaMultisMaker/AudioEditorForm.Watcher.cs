@@ -1760,14 +1760,27 @@ namespace MeesaMultisMaker
             public bool ClapOk;
         }
 
+        private string WatchVariantFor(bool foley)
+        {
+            try
+            {
+                ComboBox box = foley ? _sfxVariantBox : _musicVariantBox;
+                return SfxVariantKey(box);
+            }
+            catch { return "base"; }
+        }
+
         private async Task<WatchTake> WatchRenderOnce(string kind, bool foley,
             string prompt, string negative, double duration,
-            int steps, string catOverride, CancellationToken token)
+            int steps, string catOverride, CancellationToken token,
+            string variantOverride = null)
         {
             try
             {
                 string audioId = AudioWorkflow.NewAudioId(kind);
-                var built = AudioWorkflow.BuildTextToAudio(prompt,
+                string variant = string.IsNullOrEmpty(variantOverride)
+                    ? WatchVariantFor(foley) : variantOverride;
+                var built = BuildTextVariant(variant, prompt,
                     duration, -1, steps, false, catOverride, negative);
                 if (_comfy == null) _comfy = new ComfyUIClient(comfyUrlTextBox.Text.Trim());
                 string promptId = await _comfy.QueuePrompt(built.PromptJson, Guid.NewGuid().ToString());
@@ -1879,7 +1892,8 @@ namespace MeesaMultisMaker
         /// here; the server-side filename is a short id (see the ledger),
         /// never prompt text.
         /// </summary>
-        private async Task WatchGenerate(string vlPrompt, bool foley, CancellationToken token)
+        private async Task WatchGenerate(string vlPrompt, bool foley, CancellationToken token,
+            string variantOverride = null)
         {
             string kind = foley ? "WatcherFoley" : "WatcherMusic";
             try
@@ -1909,9 +1923,12 @@ namespace MeesaMultisMaker
                 }
                 string catOverride = foley ? "SFX" : "Music";
                 // Watcher layers inherit the user's negative boxes for
-                // their kind (same steering as manual/radio runs).
+                // their kind (same steering as manual/radio runs), and the
+                // engine dropdown selection (same variants as manual runs).
                 string negative = SafeText(() => (foley ? negSfxBox : negMusicBox).Text, string.Empty);
                 if (negative != null) negative = negative.Trim();
+                string variant = string.IsNullOrEmpty(variantOverride)
+                    ? WatchVariantFor(foley) : variantOverride;
                 int vol = foley ? 90 : 75;
                 // Quality gates: vocal bouncer (music with instrumental
                 // intent) + CLAP match floor. One retry max, air the best
@@ -1925,7 +1942,7 @@ namespace MeesaMultisMaker
                 while (takes.Count < 2)
                 {
                     var take = await WatchRenderOnce(kind, foley, attemptPrompt, attemptNeg,
-                        duration, steps, catOverride, token);
+                        duration, steps, catOverride, token, variant);
                     if (take == null)
                     {
                         if (token.IsCancellationRequested) return;

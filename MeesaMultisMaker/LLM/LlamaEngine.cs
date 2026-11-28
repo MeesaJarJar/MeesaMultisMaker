@@ -194,7 +194,7 @@ namespace MeesaMultisMaker.LLM
             var psi = new ProcessStartInfo
             {
                 FileName = exe,
-                Arguments = "-m \"" + model + "\" --host 127.0.0.1 --port " + port +
+                Arguments = "-m \"" + model + "\" --host " + AppConfig.LoopbackHost + " --port " + port +
                             " -c 2048 -t " + threads + " --no-webui --log-disable",
                 WorkingDirectory = bin,
                 UseShellExecute = false,
@@ -206,7 +206,7 @@ namespace MeesaMultisMaker.LLM
             try { proc.Start(); }
             catch (Exception ex) { throw new Exception("Could not start LLM server: " + ex.Message); }
 
-            string url = "http://127.0.0.1:" + port;
+            string url = "http://" + AppConfig.LoopbackHost + ":" + port;
             DateTime deadline = DateTime.UtcNow.AddSeconds(120);
             while (DateTime.UtcNow < deadline)
             {

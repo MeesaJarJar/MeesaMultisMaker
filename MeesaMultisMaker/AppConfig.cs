@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Xml.Serialization;
+using MeesaMultisMaker.ThreeD;
 
 namespace MeesaMultisMaker
 {
@@ -14,6 +15,16 @@ namespace MeesaMultisMaker
         private static AppConfig _instance;
         private static readonly object _lock = new object();
         private static string _configFilePath;
+
+        /// <summary>
+        /// Creates a config with defaults. Explicit construction (not just
+        /// property initializers) guarantees <see cref="GlbExport"/> is
+        /// non-null when an older config.xml has no &lt;GlbExport&gt; element.
+        /// </summary>
+        public AppConfig()
+        {
+            GlbExport = new GlbExportSettings();
+        }
 
         /// <summary>
         /// Gets the singleton instance of AppConfig
@@ -73,9 +84,72 @@ namespace MeesaMultisMaker
         public AIBackend SelectedAIBackend { get; set; } = AIBackend.ComfyUI;
 
         /// <summary>
-        /// ComfyUI server URL
+        /// ComfyUI server URL (active profile).
+        /// Per-caller overrides win: callers that need a different server
+        /// pass their own URL explicitly; this is the default.
         /// </summary>
         public string ComfyUIUrl { get; set; } = "http://localhost:8188";
+
+        /// <summary>
+        /// Saved ComfyUI server URL profiles shown in Settings.
+        /// The active <see cref="ComfyUIUrl"/> is always kept in this list on Save.
+        /// </summary>
+        public List<string> ComfyUIUrlProfiles { get; set; } = new List<string>
+        {
+            "http://localhost:8188",
+            "http://127.0.0.1:8188"
+        };
+
+        /// <summary>
+        /// Returns the caller override when non-empty, else the configured default.
+        /// </summary>
+        public string ResolveComfyUIUrl(string callerOverride)
+        {
+            if (!string.IsNullOrWhiteSpace(callerOverride))
+                return callerOverride.Trim().TrimEnd('/');
+            if (!string.IsNullOrWhiteSpace(ComfyUIUrl))
+                return ComfyUIUrl.Trim().TrimEnd('/');
+            return "http://localhost:8188";
+        }
+
+        /// <summary>
+        /// Static helper for call sites without an instance handy.
+        /// Falls back to localhost when config is unavailable.
+        /// </summary>
+        public static string ResolveComfyUrl(string callerOverride)
+        {
+            try { return Instance.ResolveComfyUIUrl(callerOverride); }
+            catch { return string.IsNullOrWhiteSpace(callerOverride) ? "http://localhost:8188" : callerOverride.Trim().TrimEnd('/'); }
+        }
+
+        /// <summary>
+        /// Absolute path to the ComfyUI server's output folder (the one /view
+        /// serves). The 3D Editor writes GLBs under &lt;this&gt;/3d so they can be
+        /// fetched back; empty means auto-detect (known install roots, then
+        /// the server's /internal/folder_paths endpoint). Settings UI is free
+        /// to edit it; the GLB dialog only displays it read-only.
+        /// </summary>
+        public string ComfyUIOutputDir { get; set; } = "";
+
+        /// <summary>
+        /// Hostname bound by localhost-only sidecars (LlamaEngine,
+        /// VisionEngine, AudioGates). "127.0.0.1" default; configurable
+        /// for machines where loopback must be named differently.
+        /// </summary>
+        public string SidecarHost { get; set; } = "127.0.0.1";
+
+        public static string LoopbackHost
+        {
+            get
+            {
+                try
+                {
+                    string h = Instance.SidecarHost;
+                    return string.IsNullOrWhiteSpace(h) ? "127.0.0.1" : h.Trim();
+                }
+                catch { return "127.0.0.1"; }
+            }
+        }
 
         /// <summary>
         /// Default positive prompt for AI generation
@@ -204,16 +278,111 @@ namespace MeesaMultisMaker
         public string JarJarAuthToken { get; set; } = "";
 
         /// <summary>
-        /// Master kill-switch for "Push to MeesaJarJar". False (default):
-        /// push buttons render grayed-out and auto-push paths skip.
-        /// Re-enable here to restore the feature without code changes.
+        /// Master kill-switch for "Push to MeesaJarJar". True (default):
+        /// push buttons render enabled and auto-push paths run.
+        /// Disable here to gray out the feature without code changes.
         /// </summary>
-        public bool JarJarPushEnabled { get; set; } = false;
+        public bool JarJarPushEnabled { get; set; } = true;
 
         /// <summary>
         /// Automatically push to MeesaJarJar after AI generation completes
         /// </summary>
         public bool JarJarAutoPush { get; set; } = false;
+
+        // ===== GENERATION LIMITS (config-ized consts; consts stay as fallbacks) =====
+
+        /// <summary>Max tiles per single ComfyUI batch submission (VRAM-bound).</summary>
+        public int MaxBatchSize { get; set; } = 8;
+
+        /// <summary>Hard ceiling honoring the AI panels (per side, px).</summary>
+        public int MaxDimension { get; set; } = 4096;
+
+        /// <summary>ImageScaleToTotalPixels input_config max, in megapixels.</summary>
+        public double MaxMegapixels { get; set; } = 16.0;
+
+        /// <summary>Gump editor undo depth.</summary>
+        public int MaxUndo { get; set; } = 20;
+
+        /// <summary>Stable Audio reprompt LLM max length.</summary>
+        public int RepromptMaxLength { get; set; } = 256;
+
+        /// <summary>Qwen3 TTS voice-clone max new tokens.</summary>
+        public int MaxNewTokens { get; set; } = 2048;
+
+        /// <summary>Qwen3 voice-clone reference-audio cap, seconds.</summary>
+        public int RefAudioMaxSeconds { get; set; } = 30;
+
+        // ===== OLLAMA DEFAULTS (bind BuiltInAudioVariants/BuiltInImageVariants) =====
+
+        /// <summary>Default Ollama server URL for Ollama-backed workflows.</summary>
+        public string OllamaUrl { get; set; } = "http://127.0.0.1:11434";
+
+        /// <summary>Default Ollama model for Ollama-backed workflows.</summary>
+        public string OllamaModel { get; set; } = "qwen3.5:0.8b";
+
+        public static string EffectiveOllamaUrl(string callerOverride)
+        {
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(callerOverride)) return callerOverride.Trim();
+                string u = Instance.OllamaUrl;
+                return string.IsNullOrWhiteSpace(u) ? "http://127.0.0.1:11434" : u.Trim();
+            }
+            catch { return string.IsNullOrWhiteSpace(callerOverride) ? "http://127.0.0.1:11434" : callerOverride.Trim(); }
+        }
+
+        public static string EffectiveOllamaModel(string callerOverride)
+        {
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(callerOverride)) return callerOverride.Trim();
+                string m = Instance.OllamaModel;
+                return string.IsNullOrWhiteSpace(m) ? "qwen3.5:0.8b" : m.Trim();
+            }
+            catch { return string.IsNullOrWhiteSpace(callerOverride) ? "qwen3.5:0.8b" : callerOverride.Trim(); }
+        }
+
+        public static int EffectiveMaxBatchSize(int fallback = 8)
+        {
+            try { int v = Instance.MaxBatchSize; return v >= 1 && v <= 64 ? v : fallback; }
+            catch { return fallback; }
+        }
+
+        public static int EffectiveMaxDimension(int fallback = 4096)
+        {
+            try { int v = Instance.MaxDimension; return v >= 64 && v <= 16384 ? v : fallback; }
+            catch { return fallback; }
+        }
+
+        public static double EffectiveMaxMegapixels(double fallback = 16.0)
+        {
+            try { double v = Instance.MaxMegapixels; return v >= 0.1 && v <= 64.0 ? v : fallback; }
+            catch { return fallback; }
+        }
+
+        public static int EffectiveMaxUndo(int fallback = 20)
+        {
+            try { int v = Instance.MaxUndo; return v >= 1 && v <= 500 ? v : fallback; }
+            catch { return fallback; }
+        }
+
+        public static int EffectiveRepromptMax(int fallback = 256)
+        {
+            try { int v = Instance.RepromptMaxLength; return v >= 1 && v <= 4096 ? v : fallback; }
+            catch { return fallback; }
+        }
+
+        public static int EffectiveMaxNewTokens(int fallback = 2048)
+        {
+            try { int v = Instance.MaxNewTokens; return v >= 1 ? v : fallback; }
+            catch { return fallback; }
+        }
+
+        public static int EffectiveRefAudioMaxSeconds(int fallback = 30)
+        {
+            try { int v = Instance.RefAudioMaxSeconds; return v >= 1 ? v : fallback; }
+            catch { return fallback; }
+        }
 
         // ===== UPDATE SETTINGS =====
 
@@ -245,6 +414,16 @@ namespace MeesaMultisMaker
         /// </summary>
         public string LlmIdeaPrompt { get; set; } =
             "Respond with a description of an object that one might find in the 1400s. Only the description, nothing else.";
+
+        // ===== 3D EDITOR GLB EXPORT (Options... dialog) =====
+
+        /// <summary>
+        /// JarJarSplatToMesh knobs for the 3D Editor's "Export GLB" option.
+        /// Edited whole by GlbExportOptionsDialog; builders receive a Clone()
+        /// so an in-flight run keeps the snapshot it queued with.
+        /// Persisted by XmlSerializer as the &lt;GlbExport&gt; element.
+        /// </summary>
+        public GlbExportSettings GlbExport { get; set; }
 
         // ===== AUDIO WATCHER (editable in the Audio Editor) =====
 
@@ -434,12 +613,31 @@ namespace MeesaMultisMaker
         {
             try
             {
+                // Keep the active URL in the profiles list.
+                try
+                {
+                    if (!string.IsNullOrWhiteSpace(ComfyUIUrl))
+                    {
+                        string norm = ComfyUIUrl.Trim().TrimEnd('/');
+                        if (ComfyUIUrlProfiles == null) ComfyUIUrlProfiles = new List<string>();
+                        bool found = false;
+                        foreach (var p in ComfyUIUrlProfiles)
+                        {
+                            if (string.Equals((p ?? "").Trim().TrimEnd('/'), norm, StringComparison.OrdinalIgnoreCase)) { found = true; break; }
+                        }
+                        if (!found) ComfyUIUrlProfiles.Add(norm);
+                    }
+                    if (ComfyUIUrlProfiles == null) ComfyUIUrlProfiles = new List<string>();
+                }
+                catch { }
                 string directory = Path.GetDirectoryName(_configFilePath);
                 if (!Directory.Exists(directory))
                 {
                     Directory.CreateDirectory(directory);
                 }
 
+                if (GlbExport == null) GlbExport = new GlbExportSettings();
+                GlbExport.Validate();
                 var serializer = new XmlSerializer(typeof(AppConfig));
                 using (var writer = new StreamWriter(_configFilePath))
                 {
@@ -465,6 +663,8 @@ namespace MeesaMultisMaker
                     using (var reader = new StreamReader(_configFilePath))
                     {
                         var config = (AppConfig)serializer.Deserialize(reader);
+                        if (config.GlbExport == null) config.GlbExport = new GlbExportSettings();
+                        else config.GlbExport.Validate();
                         return config;
                     }
                 }

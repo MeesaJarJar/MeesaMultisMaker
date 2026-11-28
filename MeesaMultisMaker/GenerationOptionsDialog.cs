@@ -116,7 +116,7 @@ namespace MeesaMultisMaker
                 Top = y,
                 Width = 420,
                 Text = "Use source structure size (recommended for preserving macro features)",
-                Checked = true
+                Checked = false
             };
             useSourceSizeCheckBox.CheckedChanged += (s, e) =>
                  {
@@ -146,7 +146,7 @@ namespace MeesaMultisMaker
                 Minimum = 1,
                 Maximum = 1000,
                 Value = Math.Min(1000, Math.Max(1, defaultSize.Width)),
-                Enabled = false
+                Enabled = true
             };
             this.Controls.Add(widthNumeric);
 
@@ -161,7 +161,7 @@ namespace MeesaMultisMaker
                 Minimum = 1,
                 Maximum = 1000,
                 Value = Math.Min(1000, Math.Max(1, defaultSize.Height)),
-                Enabled = false
+                Enabled = true
             };
             this.Controls.Add(heightNumeric);
             y += 50;

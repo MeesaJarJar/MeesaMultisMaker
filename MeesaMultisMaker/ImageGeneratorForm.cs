@@ -35,13 +35,31 @@ namespace MeesaMultisMaker
         private ComboBox modelComboBox;
 
         private Button selectInputImageButton;
+        private Button selectInputImage2Button;
         private Label inputImageLabel;
+        private Label inputImage2Label;
         private NumericUpDown resizeWidthNumeric;
         private NumericUpDown resizeHeightNumeric;
         private Panel img2imgPanel;
         private PictureBox inputImagePreview;
 
         private string _inputImagePath;
+        private string _inputImagePath2;
+
+        /// <summary>
+        /// Custom model presets always offered in the model dropdown alongside
+        /// server-fetched checkpoints. The Klein entry is a virtual engine name
+        /// (UNET/CLIP/VAE graph), the rest are CheckpointLoaderSimple files
+        /// referenced by the built-in workflows in this repo.
+        /// </summary>
+        private static readonly string[] CustomModelPresets = new string[]
+        {
+            Text2ImageWorkflow.DEFAULT_CHECKPOINT,                    // dreamshaper_8.safetensors
+            "realisticVisionV60B1_v51HyperVAE.safetensors",            // PerfectSeamless default
+            "v1-5-pruned-emaonly.ckpt",                               // InpaintWorkflow default
+            "sd_xl_turbo_1.0_fp16.safetensors",                       // SDXLTurboWorkflow default
+            Flux2KleinWorkflow.KLEIN_DISPLAY_NAME                     // virtual Klein engine entry
+        };
 
         private ComfyUIClient _comfyClient;
         private Image _generatedImage;
@@ -171,11 +189,32 @@ namespace MeesaMultisMaker
             workflowTypeComboBox = new ComboBox
             {
                 Location = new Point(120, y),
-                Width = 200,
+                Width = 285,
                 Height = 21,
                 DropDownStyle = ComboBoxStyle.DropDownList
             };
-            workflowTypeComboBox.Items.AddRange(new object[] { "Image Generation", "Image 2 Image Generation" });
+            workflowTypeComboBox.Items.AddRange(new object[] {
+                "Image Generation",
+                "Image 2 Image Generation",
+                "Flux Klein Single Edit",
+                "Flux Klein Dual Edit (2 Images)",
+                "Flux Klein 2-Image Edit (Dual Branch)",
+                "Nat Example (HD 4k)",
+                "Nat Example 2 (Composite Preview)",
+                "UO Item Generate Fast",
+                "Autosegment Sprites",
+                "RapidFlux (UO Sprite)",
+                "RapidFlux Fast",
+                "For Elminster (Flux Gen)",
+                "Vanger Plants",
+                "Seamless Texture",
+                "Perfect Seamless Texture",
+                "DLSS Upscale",
+                "HD Batch Process (Folder)",
+                "WTF Bro Batch (Folder)",
+                "Flux3 Layout Prompt"
+            });
+            workflowTypeComboBox.DropDownWidth = 300;
             workflowTypeComboBox.SelectedIndex = 0;
             workflowTypeComboBox.SelectedIndexChanged += WorkflowType_Changed;
             controlsPanel.Controls.Add(workflowTypeComboBox);
@@ -214,7 +253,7 @@ namespace MeesaMultisMaker
                 Height = 21,
                 DropDownStyle = ComboBoxStyle.DropDownList
             };
-            modelComboBox.Items.AddRange(new object[] { Text2ImageWorkflow.DEFAULT_CHECKPOINT, Flux2KleinWorkflow.KLEIN_DISPLAY_NAME });
+            modelComboBox.Items.AddRange(CustomModelPresets);
             modelComboBox.SelectedIndex = 0;
             modelComboBox.SelectedIndexChanged += ModelComboBox_SelectedIndexChanged;
             controlsPanel.Controls.Add(modelComboBox);
@@ -477,7 +516,7 @@ namespace MeesaMultisMaker
             {
                 Location = new Point(10, y),
                 Width = 850,
-                Height = 120,
+                Height = 150,
                 Visible = false,
                 BorderStyle = BorderStyle.FixedSingle
             };
@@ -569,9 +608,37 @@ namespace MeesaMultisMaker
             };
             img2imgPanel.Controls.Add(resizeHeightNumeric);
 
+            var img2Label = new Label
+            {
+                Text = "Input Image 2 (dual-edit modes):",
+                Location = new Point(5, 85),
+                Width = 200,
+                Font = new Font(this.Font, FontStyle.Bold)
+            };
+            img2imgPanel.Controls.Add(img2Label);
+
+            selectInputImage2Button = new Button
+            {
+                Text = "Select Image 2...",
+                Location = new Point(210, 82),
+                Width = 120,
+                Height = 25
+            };
+            selectInputImage2Button.Click += SelectInputImage2_Click;
+            img2imgPanel.Controls.Add(selectInputImage2Button);
+
+            inputImage2Label = new Label
+            {
+                Text = "(optional - reuses Image 1)",
+                Location = new Point(340, 85),
+                Width = 250,
+                ForeColor = Color.Gray
+            };
+            img2imgPanel.Controls.Add(inputImage2Label);
+
             controlsPanel.Controls.Add(img2imgPanel);
 
-            y += 130;
+            y += 160;
 
             var buttonPanel = new FlowLayoutPanel
             {
@@ -714,12 +781,16 @@ namespace MeesaMultisMaker
                 }
 
                 string workflow;
-                bool isImg2Img = workflowTypeComboBox.SelectedIndex == 1;
+                string mode = SelectedWorkflowMode();
+                bool needsInput = ModeRequiresInputImage(mode);
+                bool needsSecondImage = ModeRequiresSecondImage(mode);
                 string selectedModel = modelComboBox?.SelectedItem?.ToString() ?? Text2ImageWorkflow.DEFAULT_CHECKPOINT;
                 string selectedSampler = samplerComboBox.SelectedItem.ToString();
                 bool useKlein = Flux2KleinWorkflow.IsKlein(selectedModel);
 
-                if (isImg2Img)
+                string uploadedFilename = null;
+                string uploadedFilename2 = null;
+                if (needsInput)
                 {
                     if (string.IsNullOrEmpty(_inputImagePath))
                     {
@@ -731,7 +802,6 @@ namespace MeesaMultisMaker
                     statusLabel.Text = "Uploading input image...";
                     debugTextBox.AppendText("Uploading input image to ComfyUI...\r\n");
 
-                    string uploadedFilename;
                     try
                     {
                         var imageBytes = System.IO.File.ReadAllBytes(_inputImagePath);
@@ -744,59 +814,204 @@ namespace MeesaMultisMaker
                         throw;
                     }
 
-                    if (useKlein)
-                        workflow = Flux2KleinImage2ImageWorkflow.CreateWorkflow(
-                         promptTextBox.Text,
-                           negativePromptTextBox.Text,
-                      uploadedFilename,
-                             (int)resizeWidthNumeric.Value,
-                      (int)resizeHeightNumeric.Value,
-                          seed,
-                     samplerComboBox.SelectedItem.ToString()
-                      );
-                    else
-                        workflow = Image2ImageWorkflow.CreateWorkflow(
-                         promptTextBox.Text,
-                           negativePromptTextBox.Text,
-                      uploadedFilename,
-                             (int)resizeWidthNumeric.Value,
-                      (int)resizeHeightNumeric.Value,
-                        (int)stepsNumeric.Value,
-                        (double)cfgNumeric.Value,
-                        (double)denoiseNumeric.Value,
-                          seed,
-                     samplerComboBox.SelectedItem.ToString(),
+                    if (needsSecondImage)
+                    {
+                        if (!string.IsNullOrEmpty(_inputImagePath2))
+                        {
+                            try
+                            {
+                                var image2Bytes = System.IO.File.ReadAllBytes(_inputImagePath2);
+                                uploadedFilename2 = await _comfyClient.UploadImage(image2Bytes, System.IO.Path.GetFileName(_inputImagePath2));
+                                debugTextBox.AppendText($"Uploaded image 2 as: {uploadedFilename2}\r\n");
+                            }
+                            catch (Exception uploadEx)
+                            {
+                                debugTextBox.AppendText($"Upload 2 failed: {uploadEx.Message}\r\n");
+                                throw;
+                            }
+                        }
+                        else
+                        {
+                            // Dual-image graphs require both LoadImage nodes to name a
+                            // valid server-side file; reuse image 1 when no second
+                            // image was selected.
+                            uploadedFilename2 = uploadedFilename;
+                            debugTextBox.AppendText("No second image selected; reusing image 1 for both inputs.\r\n");
+                        }
+                    }
+                }
+
+                // SD checkpoint for CheckpointLoaderSimple graphs. The Klein entry
+                // is a virtual engine name (UNET/CLIP/VAE graph), so fall back to
+                // the seamless default when it is selected for an SD graph.
+                string sdCheckpoint = selectedModel;
+                if (string.IsNullOrWhiteSpace(sdCheckpoint) || Flux2KleinWorkflow.IsKlein(sdCheckpoint))
+                    sdCheckpoint = SeamlessTextureWorkflow.DEFAULT_CHECKPOINT;
+
+                // Background/composite branches in the orphan graphs are
+                // preview-only LoadImage nodes; they still fail validation with
+                // an empty filename, so default them to a real uploaded file.
+                string backgroundFile = uploadedFilename2 ?? uploadedFilename ?? string.Empty;
+
+                switch (mode)
+                {
+                    case "Image 2 Image Generation":
+                        if (useKlein)
+                            workflow = Flux2KleinImage2ImageWorkflow.CreateWorkflow(
+                             promptTextBox.Text,
+                               negativePromptTextBox.Text,
+                          uploadedFilename,
+                                 (int)resizeWidthNumeric.Value,
+                          (int)resizeHeightNumeric.Value,
+                              seed,
+                         samplerComboBox.SelectedItem.ToString()
+                          );
+                        else
+                            workflow = Image2ImageWorkflow.CreateWorkflow(
+                             promptTextBox.Text,
+                               negativePromptTextBox.Text,
+                          uploadedFilename,
+                                 (int)resizeWidthNumeric.Value,
+                          (int)resizeHeightNumeric.Value,
+                            (int)stepsNumeric.Value,
+                            (double)cfgNumeric.Value,
+                            (double)denoiseNumeric.Value,
+                              seed,
+                         samplerComboBox.SelectedItem.ToString(),
+                                schedulerComboBox.SelectedItem.ToString(),
+                                selectedModel
+                          );
+                        break;
+                    case "Flux Klein Single Edit":
+                        workflow = FluxKleinSingleEditWorkflow.CreateWorkflow(
+                            promptTextBox.Text, uploadedFilename, seed);
+                        break;
+                    case "Flux Klein Dual Edit (2 Images)":
+                        workflow = FluxKleinDualEditWorkflow.CreateWorkflow(
+                            promptTextBox.Text, uploadedFilename, uploadedFilename2, seed);
+                        break;
+                    case "Flux Klein 2-Image Edit (Dual Branch)":
+                        workflow = FluxKlein2ImageEditWorkflow.CreateWorkflow(
+                            promptTextBox.Text, null, uploadedFilename, uploadedFilename2,
+                            seed, seed);
+                        break;
+                    case "Nat Example (HD 4k)":
+                        workflow = NatExampleWorkflow.CreateWorkflow(
+                            promptTextBox.Text, uploadedFilename, seed);
+                        break;
+                    case "Nat Example 2 (Composite Preview)":
+                        workflow = NatExample2CompositeWorkflow.CreateWorkflow(
+                            promptTextBox.Text, uploadedFilename, backgroundFile, 180, 180, seed);
+                        break;
+                    case "UO Item Generate Fast":
+                        workflow = UoItemGenerateFastWorkflow.CreateWorkflow(
+                            promptTextBox.Text, uploadedFilename, backgroundFile, seed, seed);
+                        break;
+                    case "Autosegment Sprites":
+                        workflow = DfAsDgDaAutosegmentWorkflow.CreateWorkflow(
+                            promptTextBox.Text, uploadedFilename, seed);
+                        break;
+                    case "RapidFlux (UO Sprite)":
+                        workflow = RapidFluxWorkflow.CreateWorkflow(
+                            promptTextBox.Text, uploadedFilename, backgroundFile, seed);
+                        break;
+                    case "RapidFlux Fast":
+                        workflow = RapidFluxFastWorkflow.CreateWorkflow(
+                            promptTextBox.Text, uploadedFilename, backgroundFile, seed);
+                        break;
+                    case "For Elminster (Flux Gen)":
+                        workflow = ForElminsterRapidFluxGenWorkflow.CreateWorkflow(
+                            promptTextBox.Text, uploadedFilename, seed);
+                        break;
+                    case "Vanger Plants":
+                        workflow = VangerPlantsWorkflow.CreateWorkflow(
+                            promptTextBox.Text, uploadedFilename, seed);
+                        break;
+                    case "Seamless Texture":
+                        workflow = SeamlessTextureWorkflow.CreateWorkflow(
+                            promptTextBox.Text,
+                            negativePromptTextBox.Text,
+                            sdCheckpoint,
+                            null,
+                            seed,
+                            (int)stepsNumeric.Value,
+                            (double)cfgNumeric.Value,
+                            samplerComboBox.SelectedItem.ToString(),
                             schedulerComboBox.SelectedItem.ToString(),
-                            selectedModel
-                      );
-                }
-                else if (useKlein)
-                {
-                    workflow = Flux2KleinWorkflow.CreateWorkflow(
-                  promptTextBox.Text,
-                          "",
-              (int)widthNumeric.Value,
-                 (int)heightNumeric.Value,
-             Flux2KleinWorkflow.KLEIN_STEPS,
-                           Flux2KleinWorkflow.KLEIN_CFG,
-                       seed,
-           selectedSampler
-                         );
-                }
-                else
-                {
-                    workflow = DreamshaperWorkflow.CreateWorkflow(
-                  promptTextBox.Text,
-                          negativePromptTextBox.Text,
-              (int)widthNumeric.Value,
-                 (int)heightNumeric.Value,
-             (int)stepsNumeric.Value,
-                           (double)cfgNumeric.Value,
-                       seed,
-           samplerComboBox.SelectedItem.ToString(),
-                          schedulerComboBox.SelectedItem.ToString(),
-                          selectedModel
-                         );
+                            (int)widthNumeric.Value,
+                            (int)heightNumeric.Value);
+                        break;
+                    case "Perfect Seamless Texture":
+                        workflow = PerfectSeamlessTextureWorkflow.CreateWorkflow(
+                            promptTextBox.Text,
+                            negativePromptTextBox.Text,
+                            sdCheckpoint,
+                            null,
+                            seed,
+                            (int)stepsNumeric.Value,
+                            (double)cfgNumeric.Value,
+                            samplerComboBox.SelectedItem.ToString(),
+                            schedulerComboBox.SelectedItem.ToString());
+                        break;
+                    case "DLSS Upscale":
+                        workflow = DlssUpscaleWorkflow.CreateWorkflow(uploadedFilename);
+                        break;
+                    case "HD Batch Process (Folder)":
+                        workflow = HdProcessUoWorkflow.CreateWorkflow(
+                            promptTextBox.Text,
+                            System.IO.Path.GetDirectoryName(_inputImagePath) ?? string.Empty,
+                            seed.HasValue ? unchecked((int)seed.Value) : 558,
+                            seed ?? 1L);
+                        break;
+                    case "WTF Bro Batch (Folder)":
+                        workflow = WtfBroWorkflow.CreateWorkflow(
+                            promptTextBox.Text,
+                            System.IO.Path.GetDirectoryName(_inputImagePath) ?? string.Empty,
+                            seed.HasValue ? unchecked((int)seed.Value) : 0,
+                            seed ?? 244298271001961L);
+                        break;
+                    case "Flux3 Layout Prompt":
+                        workflow = Flux3LayoutPromptWorkflow.CreateWorkflow(
+                            promptTextBox.Text,
+                            uploadedFilename,
+                            uploadedFilename2 ?? uploadedFilename,
+                            seed,
+                            (int)stepsNumeric.Value,
+                            (double)cfgNumeric.Value,
+                            samplerComboBox.SelectedItem.ToString(),
+                            schedulerComboBox.SelectedItem.ToString());
+                        break;
+                    case "Image Generation":
+                    default:
+                        if (useKlein)
+                        {
+                            workflow = Flux2KleinWorkflow.CreateWorkflow(
+                          promptTextBox.Text,
+                                  "",
+                      (int)widthNumeric.Value,
+                         (int)heightNumeric.Value,
+                     Flux2KleinWorkflow.KLEIN_STEPS,
+                                   Flux2KleinWorkflow.KLEIN_CFG,
+                               seed,
+                   selectedSampler
+                                 );
+                        }
+                        else
+                        {
+                            workflow = DreamshaperWorkflow.CreateWorkflow(
+                          promptTextBox.Text,
+                                  negativePromptTextBox.Text,
+                      (int)widthNumeric.Value,
+                         (int)heightNumeric.Value,
+                     (int)stepsNumeric.Value,
+                                   (double)cfgNumeric.Value,
+                               seed,
+                   samplerComboBox.SelectedItem.ToString(),
+                                  schedulerComboBox.SelectedItem.ToString(),
+                                  selectedModel
+                                 );
+                        }
+                        break;
                 }
 
                 debugTextBox.AppendText($"Workflow created: {workflow.Length} chars\r\n");
@@ -930,14 +1145,58 @@ namespace MeesaMultisMaker
                            MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
 
+        private string SelectedWorkflowMode()
+        {
+            return workflowTypeComboBox?.SelectedItem?.ToString() ?? "Image Generation";
+        }
+
+        /// <summary>
+        /// Modes that upload the selected input image before queueing
+        /// (reference-edit, sprite-pipeline, upscale and folder-batch graphs).
+        /// Pure text-to-image and seamless-texture graphs need no input.
+        /// </summary>
+        private static bool ModeRequiresInputImage(string mode)
+        {
+            switch (mode)
+            {
+                case "Image Generation":
+                case "Seamless Texture":
+                case "Perfect Seamless Texture":
+                    return false;
+                default:
+                    return true;
+            }
+        }
+
+        /// <summary>
+        /// Dual-image graphs (second LoadImage node). When no second image is
+        /// selected the first upload is reused so validation still passes.
+        /// </summary>
+        private static bool ModeRequiresSecondImage(string mode)
+        {
+            switch (mode)
+            {
+                case "Flux Klein Dual Edit (2 Images)":
+                case "Flux Klein 2-Image Edit (Dual Branch)":
+                case "Nat Example 2 (Composite Preview)":
+                case "UO Item Generate Fast":
+                case "RapidFlux (UO Sprite)":
+                case "RapidFlux Fast":
+                case "Flux3 Layout Prompt":
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
         private void WorkflowType_Changed(object sender, EventArgs e)
         {
-            bool isImg2Img = workflowTypeComboBox.SelectedIndex == 1;
-            img2imgPanel.Visible = isImg2Img;
+            string mode = SelectedWorkflowMode();
+            img2imgPanel.Visible = ModeRequiresInputImage(mode);
             // Klein img2img and txt2img both run 4 steps per the baseline user
             // workflow (reference-edit graph, no denoise input).
             if (Flux2KleinWorkflow.IsKlein(modelComboBox?.SelectedItem?.ToString()))
-                ApplyKleinPreset(isImg2Img);
+                ApplyKleinPreset(ModeRequiresInputImage(mode));
         }
 
         private void ApplyKleinPreset(bool isImg2Img)
@@ -956,8 +1215,7 @@ namespace MeesaMultisMaker
             // Switching back to an SD checkpoint leaves the controls untouched.
             if (modelComboBox == null) return;
             if (!Flux2KleinWorkflow.IsKlein(modelComboBox.SelectedItem?.ToString())) return;
-            bool isImg2Img = workflowTypeComboBox != null && workflowTypeComboBox.SelectedIndex == 1;
-            ApplyKleinPreset(isImg2Img);
+            ApplyKleinPreset(ModeRequiresInputImage(SelectedWorkflowMode()));
             if (samplerComboBox != null)
             {
                 int idx = samplerComboBox.Items.IndexOf("euler");
@@ -979,9 +1237,13 @@ namespace MeesaMultisMaker
                 foreach (var cp in checkpoints)
                     modelComboBox.Items.Add(cp);
 
-                // Klein is a virtual engine entry, not a server checkpoint - always keep it listed.
-                if (modelComboBox.Items.IndexOf(Flux2KleinWorkflow.KLEIN_DISPLAY_NAME) < 0)
-                    modelComboBox.Items.Add(Flux2KleinWorkflow.KLEIN_DISPLAY_NAME);
+                // Custom presets are not server checkpoints - always keep the
+                // missing ones listed.
+                foreach (var preset in CustomModelPresets)
+                {
+                    if (modelComboBox.Items.IndexOf(preset) < 0)
+                        modelComboBox.Items.Add(preset);
+                }
 
                 if (!string.IsNullOrEmpty(currentSelection))
                 {
@@ -1038,6 +1300,23 @@ namespace MeesaMultisMaker
                         inputImageLabel.Text = "Failed to load image";
                         inputImageLabel.ForeColor = Color.Red;
                     }
+                }
+            }
+        }
+
+        private void SelectInputImage2_Click(object sender, EventArgs e)
+        {
+            using (var ofd = new OpenFileDialog())
+            {
+                ofd.Filter = "Image Files|*.png;*.jpg;*.jpeg;*.bmp;*.gif|All Files|*.*";
+                ofd.Title = "Select Second Input Image";
+
+                if (ofd.ShowDialog() == DialogResult.OK)
+                {
+                    _inputImagePath2 = ofd.FileName;
+                    inputImage2Label.Text = System.IO.Path.GetFileName(_inputImagePath2);
+                    inputImage2Label.ForeColor = Color.Black;
+                    debugTextBox.AppendText($"Input image 2 loaded: {System.IO.Path.GetFileName(_inputImagePath2)}\r\n");
                 }
             }
         }

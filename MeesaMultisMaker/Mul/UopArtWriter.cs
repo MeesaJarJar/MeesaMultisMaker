@@ -74,7 +74,7 @@ namespace MeesaMultisMaker.Mul
                 }
 
                 int updatedCount = 0;
-                int skippedCount = 0;
+                int appendedCount = 0;
 
                 // For each item to update, find its entry and update the data
                 foreach (var kvp in items)
@@ -104,23 +104,38 @@ namespace MeesaMultisMaker.Mul
                     }
                     else
                     {
-                        skippedCount++;
-                        System.Diagnostics.Debug.WriteLine($"UopArtWriter: Entry not found for item 0x{itemId:X4} (hash 0x{hash:X16}) — skipped, UOP append not supported");
+                        // No slot yet: append a new entry. WriteUopFile rebuilds
+                        // the whole table from uopData.Entries, so appended
+                        // entries are persisted like updated ones.
+                        uopData.Entries.Add(new UopEntry
+                        {
+                            Hash = hash,
+                            Data = newData,
+                            DecompressedSize = newData.Length,
+                            CompressedSize = newData.Length,
+                            CompressionType = 0,
+                            HeaderLength = 0,
+                            DataOffset = 0,
+                            Checksum = 0,
+                            Modified = true
+                        });
+                        appendedCount++;
+
+                        System.Diagnostics.Debug.WriteLine($"UopArtWriter: Appended new entry for item 0x{itemId:X4} (index {uopIndex}, hash 0x{hash:X16})");
                     }
                 }
 
-                if (updatedCount > 0)
+                int writtenCount = updatedCount + appendedCount;
+                if (writtenCount > 0)
                 {
                     // Rebuild the UOP file with updated data
                     WriteUopFile(uopPath, uopData);
-                    System.Diagnostics.Debug.WriteLine($"UopArtWriter: Successfully updated {updatedCount} entries in UOP file");
+                    System.Diagnostics.Debug.WriteLine($"UopArtWriter: Successfully wrote {writtenCount} entries to UOP file ({updatedCount} updated, {appendedCount} appended)");
                 }
-                // updatedCount counts only actually-written entries; skipped IDs (no UOP
-                // slot to append to) are excluded so callers never over-report success.
-                if (skippedCount > 0)
-                    System.Diagnostics.Debug.WriteLine($"UopArtWriter: WARNING — {skippedCount} item(s) skipped (beyond UOP range, append not supported)");
-
-                return updatedCount;
+                // writtenCount counts every actually-persisted entry (updated
+                // in place + appended); with append support nothing should be
+                // skipped, so callers can report the return value directly.
+                return writtenCount;
             }
             catch (Exception ex)
             {

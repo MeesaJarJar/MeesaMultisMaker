@@ -25,7 +25,7 @@ namespace MeesaMultisMaker
         private bool _accepting;
         private bool _progSet;
         private bool _llmBusy;
-        private bool _acEnabled = false; // autocomplete temporarily disabled by request
+        private bool _acEnabled = true; // autocomplete ON by default; every LLM call sites fall back gracefully when the model file is missing (no auto-download while typing)
 
         private const string IdeaSystem =
             "You are an idea generator. You respond with a description of an object or group of objects.";

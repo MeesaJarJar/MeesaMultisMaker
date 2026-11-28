@@ -230,7 +230,7 @@ namespace MeesaMultisMaker.Audio
             {
                 FileName = exe,
                 Arguments = "-m \"" + ModelPath() + "\" --mmproj \"" + MmprojPath() + "\"" +
-                            " --host 127.0.0.1 --port " + port +
+                            " --host " + AppConfig.LoopbackHost + " --port " + port +
                             " -c 4096 -t " + threads + " --no-webui --log-disable",
                 WorkingDirectory = bin,
                 UseShellExecute = false,
@@ -243,7 +243,7 @@ namespace MeesaMultisMaker.Audio
             catch (Exception ex) { throw new Exception("Could not start vision server: " + ex.Message); }
 
             if (log != null) log("Vision server starting (first load takes a while)...");
-            string url = "http://127.0.0.1:" + port;
+            string url = "http://" + AppConfig.LoopbackHost + ":" + port;
             DateTime deadline = DateTime.UtcNow.AddMinutes(10);
             while (DateTime.UtcNow < deadline)
             {

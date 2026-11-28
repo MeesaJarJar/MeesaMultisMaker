@@ -175,7 +175,7 @@ namespace MeesaMultisMaker
                 int dur = Math.Max(1, Math.Min(600, (int)Math.Round(seconds)));
                 if (promptSfxBox == null || durSfxNum == null)
                 {
-                    MessageBox.Show(this, "SFX tab is not available.", "Audio Editor");
+                    MessageBox.Show(this, "SFX generation controls are not ready yet. Open the SFX tab once (it builds on first show), then retry this button.", "Audio Editor");
                     return;
                 }
                 promptSfxBox.Text = caption + " Length: " + dur + " seconds";

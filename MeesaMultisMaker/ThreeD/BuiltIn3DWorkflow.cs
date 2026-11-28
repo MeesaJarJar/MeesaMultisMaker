@@ -88,7 +88,12 @@ namespace MeesaMultisMaker.ThreeD
             string bgRemoval = null,
             string fluxUnet = null,
             string fluxClip = null,
-            string fluxVae = null)
+            string fluxVae = null,
+            bool exportGlb = false,
+            string glbFileName = null,
+            bool includeGlbPreview = true,
+            bool includePoissonMaxFaces = false,
+            GlbExportSettings glbSettings = null)
         {
             if (seed < 0)
                 seed = ((long)(uint)new Random().Next() << 32) | (long)(uint)new Random().Next();
@@ -124,6 +129,27 @@ namespace MeesaMultisMaker.ThreeD
             string fluxStage = skipFlux ? string.Empty : FluxStageJson(
                 prompt, inputImageFilename, fluxSteps, fluxSeedStr,
                 fluxUnet, fluxClip, fluxVae);
+
+            // Optional GLB export: JarJarSplatToMesh reads the same PLY splat
+            // produced by node 92 and writes <output_folder>/<filename>.glb.
+            // TRIMESH cannot feed core SaveGLB, so this node is the only sink.
+            // Mesh knobs come from GlbExportSettings (defaults = improved
+            // values); includeGlbPreview only applies when no settings object
+            // is supplied, so the Options dialog's preview toggle wins.
+            // output_folder is the absolute server path resolved by the 3D
+            // Editor (empty falls back to "./output"), and min_component rides
+            // with the same older-install gate as the Poisson widgets.
+            string glbStage = null;
+            if (exportGlb && !string.IsNullOrWhiteSpace(glbFileName))
+            {
+                GlbExportSettings glb = glbSettings != null
+                    ? glbSettings.Clone()
+                    : new GlbExportSettings();
+                if (glbSettings == null) glb.IncludePreview = includeGlbPreview;
+                glb.Validate();
+                glbStage = GlbStageJson(glbFileName, glb, includePoissonMaxFaces);
+            }
+            if (glbStage == null) glbStage = string.Empty;
 
             string promptNode = skipFlux ? string.Empty :
                 "  \"138\": {" + "\n" +
@@ -265,6 +291,7 @@ namespace MeesaMultisMaker.ThreeD
                 "    },\n" +
                 "    \"class_type\": \"SplatToFile3D\"\n" +
                 "  },\n" +
+                glbStage +
                 "  \"132\": {\n" +
                 "    \"inputs\": {\n" +
                 "      \"image\": \"" + inputImageFilename + "\"\n" +
@@ -300,6 +327,42 @@ namespace MeesaMultisMaker.ThreeD
                 "    \"class_type\": \"SaveGLB\"\n" +
                 "  }\n" +
                 "}";
+        }
+
+        private static string GlbStageJson(string glbFileName,
+            GlbExportSettings settings, bool includePoissonMaxFaces)
+        {
+            string json =
+                "  \"mm_glb\": {\n" +
+                "    \"inputs\": {\n" +
+                GlbExportPatch.GlbInputsJson("92", glbFileName, settings, includePoissonMaxFaces) +
+                "    },\n" +
+                "    \"class_type\": \"JarJarSplatToMesh\"\n" +
+                "  },\n";
+            if (!settings.IncludePreview)
+                return json;
+            return json +
+                "  \"mm_glbpreview\": {\n" +
+                "    \"inputs\": {\n" +
+                "      \"mesh\": [\"mm_glb\", 0],\n" +
+                "      \"width\": 768,\n" +
+                "      \"height\": 768,\n" +
+                "      \"yaw_deg\": 35.0,\n" +
+                "      \"pitch_deg\": 15.0,\n" +
+                "      \"zoom\": 1.0,\n" +
+                "      \"background\": \"dark\",\n" +
+                "      \"shading\": true,\n" +
+                "      \"ambient\": 0.35,\n" +
+                "      \"flip_texture_v\": true\n" +
+                "    },\n" +
+                "    \"class_type\": \"JarJarMeshRenderImage\"\n" +
+                "  },\n" +
+                "  \"mm_glbimg\": {\n" +
+                "    \"inputs\": {\n" +
+                "      \"images\": [\"mm_glbpreview\", 0]\n" +
+                "    },\n" +
+                "    \"class_type\": \"PreviewImage\"\n" +
+                "  },\n";
         }
 
         private static string FluxOnlyJson(string prompt, string inputImage, int fluxSteps,

@@ -65,8 +65,8 @@ namespace MeesaMultisMaker.Audio
             if (string.IsNullOrEmpty(language)) language = DEFAULT_LANGUAGE;
             if (string.IsNullOrEmpty(refAudioServerName)) refAudioServerName = DEFAULT_REF_AUDIO;
             if (seed < 0) seed = RandomSeed();
-            if (maxNewTokens < 1) maxNewTokens = DEFAULT_MAX_NEW_TOKENS;
-            if (refAudioMaxSeconds < 1) refAudioMaxSeconds = DEFAULT_REF_AUDIO_MAX_SECONDS;
+            if (maxNewTokens < 1) maxNewTokens = AppConfig.EffectiveMaxNewTokens(DEFAULT_MAX_NEW_TOKENS);
+            if (refAudioMaxSeconds < 1) refAudioMaxSeconds = AppConfig.EffectiveRefAudioMaxSeconds(DEFAULT_REF_AUDIO_MAX_SECONDS);
 
             var inv = CultureInfo.InvariantCulture;
             string t = EscapeJson(text);
@@ -189,8 +189,8 @@ namespace MeesaMultisMaker.Audio
             if (string.IsNullOrEmpty(language)) language = DEFAULT_LANGUAGE;
             if (string.IsNullOrEmpty(refAudioServerName)) refAudioServerName = DEFAULT_REF_AUDIO;
             if (seed < 0) seed = RandomSeed();
-            if (maxNewTokens < 1) maxNewTokens = DEFAULT_MAX_NEW_TOKENS;
-            if (refAudioMaxSeconds < 1) refAudioMaxSeconds = DEFAULT_REF_AUDIO_MAX_SECONDS;
+            if (maxNewTokens < 1) maxNewTokens = AppConfig.EffectiveMaxNewTokens(DEFAULT_MAX_NEW_TOKENS);
+            if (refAudioMaxSeconds < 1) refAudioMaxSeconds = AppConfig.EffectiveRefAudioMaxSeconds(DEFAULT_REF_AUDIO_MAX_SECONDS);
 
             var inv = CultureInfo.InvariantCulture;
             string t = EscapeJson(text);
@@ -412,7 +412,7 @@ namespace MeesaMultisMaker.Audio
             if (seed < 0) seed = RandomSeed();
             if (string.IsNullOrEmpty(promptName)) promptName = DEFAULT_PROMPT_NAME;
             if (refText == null) refText = text;
-            if (refAudioMaxSeconds < 1) refAudioMaxSeconds = DEFAULT_REF_AUDIO_MAX_SECONDS;
+            if (refAudioMaxSeconds < 1) refAudioMaxSeconds = AppConfig.EffectiveRefAudioMaxSeconds(DEFAULT_REF_AUDIO_MAX_SECONDS);
 
             var inv = CultureInfo.InvariantCulture;
             string t = EscapeJson(text);
@@ -553,8 +553,8 @@ namespace MeesaMultisMaker.Audio
             if (string.IsNullOrEmpty(cloneLanguage)) cloneLanguage = DEFAULT_CLONE_LANGUAGE;
             if (designSeed < 0) designSeed = RandomSeed();
             if (cloneSeed < 0) cloneSeed = RandomSeed();
-            if (maxNewTokens < 1) maxNewTokens = DEFAULT_MAX_NEW_TOKENS;
-            if (refAudioMaxSeconds < 1) refAudioMaxSeconds = DEFAULT_REF_AUDIO_MAX_SECONDS;
+            if (maxNewTokens < 1) maxNewTokens = AppConfig.EffectiveMaxNewTokens(DEFAULT_MAX_NEW_TOKENS);
+            if (refAudioMaxSeconds < 1) refAudioMaxSeconds = AppConfig.EffectiveRefAudioMaxSeconds(DEFAULT_REF_AUDIO_MAX_SECONDS);
             if (string.IsNullOrEmpty(promptName)) promptName = DEFAULT_PROMPT_NAME;
             if (promptRefText == null) promptRefText = designText;
 

@@ -15,6 +15,16 @@ namespace MeesaMultisMaker
     /// Only splat RGB changes; XYZ, scale, rotation, opacity and normals are
     /// untouched, so the ham keeps its exact shape with a fresh skin.
     /// WYSIWYG single-view projection using the live viewport camera.
+    ///
+    /// Server-side equivalents (Generate 3D workflow dropdown, no local
+    /// projection involved):
+    /// - JobRetextureWorkflow (inputImage + frozen input GLB -&gt; retextured GLB)
+    /// - FagghWorkflow (inputImage + retextureImage + frozen input GLB -&gt; painted GLB)
+    /// - HunyuanRepaintGlbWorkflow (inputImage + frozen input mesh -&gt; painted mesh)
+    /// Those need a server-visible GLB/mesh path, so they are NOT auto-routed
+    /// here: the dropdown queues them with the staged init image, while this
+    /// local projection stays the offline equivalent operating on the loaded
+    /// splat cloud (selection-aware, one undo step, no server round-trip).
     /// </summary>
     public partial class ThreeDEditorForm
     {

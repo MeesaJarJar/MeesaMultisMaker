@@ -138,7 +138,7 @@ namespace MeesaMultisMaker.Audio
             // A previous python already serving (dev rerun)?
             if (!PortFree(Port))
             {
-                string reuse = "http://127.0.0.1:" + Port;
+                string reuse = "http://" + AppConfig.LoopbackHost + ":" + Port;
                 if (await HealthOk(reuse))
                 {
                     _url = reuse;
@@ -208,7 +208,7 @@ namespace MeesaMultisMaker.Audio
                 try { log("Quality gates starting (models load once, ~20s)..."); }
                 catch { }
             }
-            string url = "http://127.0.0.1:" + Port;
+            string url = "http://" + AppConfig.LoopbackHost + ":" + Port;
             DateTime deadline = DateTime.UtcNow.AddMinutes(6);
             while (DateTime.UtcNow < deadline)
             {

@@ -422,6 +422,11 @@ namespace MeesaMultisMaker.Controls
             {
                 bool isCustom = backgroundModeComboBox.SelectedItem.ToString() == "Custom Color";
                 colorPickerPanel.Visible = isCustom;
+                // Keep the "(Click to pick)" hint in step with the swatch so
+                // Custom mode never looks half-built; the RGB text itself is
+                // refreshed by UpdateColorPickerDisplay().
+                if (colorPickerLabel != null) colorPickerLabel.Visible = isCustom;
+                UpdateColorPickerDisplay();
                 OnEffectsChanged();
             };
             contentPanel.Controls.Add(backgroundModeComboBox);
@@ -1392,7 +1397,7 @@ namespace MeesaMultisMaker.Controls
             // No host subscribed: arm nothing (no fallback for SAM points).
             if (SamSelectRequested == null)
             {
-                SetStatus("SAM host not available", Color.Orange);
+                SetStatus("SAM Select needs an image canvas host — open an image in the editor, then retry.", Color.Orange);
                 return;
             }
             if (IsEyedropperArmed)

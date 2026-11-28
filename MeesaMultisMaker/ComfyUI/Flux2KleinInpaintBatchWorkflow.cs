@@ -16,6 +16,9 @@ namespace MeesaMultisMaker.ComfyUI
         /// <summary>Max tiles per single ComfyUI submission (tune to available VRAM).</summary>
         public const int MAX_BATCH_SIZE = 8;
 
+        /// <summary>Config-bound effective batch cap (AppConfig.MaxBatchSize, const as fallback).</summary>
+        public static int EffectiveMaxBatchSize { get { return AppConfig.EffectiveMaxBatchSize(MAX_BATCH_SIZE); } }
+
         public static string CreateWorkflow(
             string positivePrompt,
             string negativePrompt,

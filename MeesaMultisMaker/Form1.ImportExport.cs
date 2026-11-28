@@ -688,7 +688,7 @@ namespace MeesaMultisMaker
                 manifestLines.Add("# AI Component Manifest (TSV)");
                 manifestLines.Add($"# generatedUtc={DateTime.UtcNow:o}");
                 manifestLines.Add("# one file per unique ID; shared by all placements of that ID");
-                manifestLines.Add("file\tgraphicId\tgridX\tgridY\tz\tlayer\tflags\twidth\theight");
+                manifestLines.Add("file\tgraphicId\tgridX\tgridY\tz\tlayer\tflags\twidth\theight\tscale\trotation\tflipH\tflipV\tpixOffX\tpixOffY\tskewTLx\tskewTLy\tskewTRx\tskewTRy\tskewBRx\tskewBRy\tskewBLx\tskewBLy");
                 int hiddenCount = placedObjects.Count(o => o.Hidden);
 
                 // Canvas paint order (shared ComparePaintOrder: back-to-front),
@@ -713,9 +713,10 @@ namespace MeesaMultisMaker
 
                 // Art is exported raw: a fresh clone of the winner's image,
                 // WITHOUT burning per-tile transforms. Scale/Rotation/Flip/
-                // Skew/PixelOffset differ per placement and have no manifest
-                // columns, so baking them into the shared PNG would corrupt
-                // every other placement of that ID on import.
+                // Skew/PixelOffset differ per placement, so they ride along
+                // as manifest columns (parsed back on import); baking them
+                // into the shared PNG would corrupt every other placement
+                // of that ID on import.
                 var groupToFile = new Dictionary<string, string>();
                 var groupToSize = new Dictionary<string, Size>();
                 int fileIdx = 0;
@@ -746,6 +747,8 @@ namespace MeesaMultisMaker
 
                 // One manifest row per non-hidden placement (rows share their
                 // ID's artwork file); w/h describe that PNG, not the tile.
+                // Trailing transform columns round-trip per-placement edits;
+                // old 9-column rows (no transforms) still load with defaults.
                 int rowCount = 0;
                 foreach (var obj in ordered)
                 {
@@ -753,7 +756,13 @@ namespace MeesaMultisMaker
                     string fileName;
                     if (!groupToFile.TryGetValue(key, out fileName)) continue;
                     var artSize = groupToSize[key];
-                    manifestLines.Add($"{fileName}\t{EnsureHexPrefix(key)}\t{obj.GridX}\t{obj.GridY}\t{obj.Z}\t{obj.Layer}\t{obj.Flags}\t{artSize.Width}\t{artSize.Height}");
+                    manifestLines.Add(string.Format(CultureInfo.InvariantCulture,
+                        "{0}\t{1}\t{2}\t{3}\t{4}\t{5}\t{6}\t{7}\t{8}\t{9}\t{10}\t{11}\t{12}\t{13}\t{14}\t{15}\t{16}\t{17}\t{18}\t{19}\t{20}\t{21}\t{22}",
+                        fileName, EnsureHexPrefix(key), obj.GridX, obj.GridY, obj.Z, obj.Layer, obj.Flags, artSize.Width, artSize.Height,
+                        obj.Scale, obj.Rotation, obj.FlipHorizontal ? 1 : 0, obj.FlipVertical ? 1 : 0,
+                        obj.PixelOffsetX, obj.PixelOffsetY,
+                        obj.SkewTopLeft.X, obj.SkewTopLeft.Y, obj.SkewTopRight.X, obj.SkewTopRight.Y,
+                        obj.SkewBottomRight.X, obj.SkewBottomRight.Y, obj.SkewBottomLeft.X, obj.SkewBottomLeft.Y));
                     rowCount++;
                 }
                 var manifestPath = Path.Combine(targetRoot, "manifest.txt");
@@ -914,7 +923,20 @@ namespace MeesaMultisMaker
                     if (!int.TryParse(parts[6], NumberStyles.Integer, CultureInfo.InvariantCulture, out flags)) flags = 0;
                     if (!int.TryParse(parts[7], NumberStyles.Integer, CultureInfo.InvariantCulture, out w)) w = 0;
                     if (!int.TryParse(parts[8], NumberStyles.Integer, CultureInfo.InvariantCulture, out h)) h = 0;
-                    items.Add(new AiComponentItem { File = parts[0], GraphicId = parts[1], GridX = gx, GridY = gy, Z = z, Layer = layer, Flags = flags, Width = w, Height = h });
+                    // Optional per-placement transform columns (new 23-col
+                    // rows). Old 9-col rows fall through with defaults.
+                    float scale = ParseManifestFloat(parts, 9, 1f);
+                    float rotation = ParseManifestFloat(parts, 10, 0f);
+                    bool flipH = ParseManifestInt(parts, 11, 0) != 0;
+                    bool flipV = ParseManifestInt(parts, 12, 0) != 0;
+                    int pixX = ParseManifestInt(parts, 13, 0);
+                    int pixY = ParseManifestInt(parts, 14, 0);
+                    float tlx = ParseManifestFloat(parts, 15, 0f), tly = ParseManifestFloat(parts, 16, 0f);
+                    float trx = ParseManifestFloat(parts, 17, 0f), tryy = ParseManifestFloat(parts, 18, 0f);
+                    float brx = ParseManifestFloat(parts, 19, 0f), bry = ParseManifestFloat(parts, 20, 0f);
+                    float blx = ParseManifestFloat(parts, 21, 0f), bly = ParseManifestFloat(parts, 22, 0f);
+                    if (scale <= 0f || float.IsNaN(scale) || float.IsInfinity(scale)) scale = 1f;
+                    items.Add(new AiComponentItem { File = parts[0], GraphicId = parts[1], GridX = gx, GridY = gy, Z = z, Layer = layer, Flags = flags, Width = w, Height = h, Scale = scale, Rotation = rotation, FlipHorizontal = flipH, FlipVertical = flipV, PixelOffsetX = pixX, PixelOffsetY = pixY, SkewTopLeft = new PointF(tlx, tly), SkewTopRight = new PointF(trx, tryy), SkewBottomRight = new PointF(brx, bry), SkewBottomLeft = new PointF(blx, bly) });
                 }
                 if (items.Count == 0) { MessageBox.Show("Manifest contained no items.", "Import Components", MessageBoxButtons.OK, MessageBoxIcon.Information); return; }
                 PushUndo();
@@ -946,7 +968,7 @@ namespace MeesaMultisMaker
                         int gx = it.GridX + shiftX;
                         int gy = it.GridY + shiftY;
                         var iso = GridToIso(gx, gy);
-                        placedObjects.Add(new PlacedObject { Image = img, GraphicId = EnsureHexPrefix(it.GraphicId), GridX = gx, GridY = gy, Z = it.Z, Flags = it.Flags, IsoPosition = iso, Layer = nextLayer++ });
+                        placedObjects.Add(new PlacedObject { Image = img, GraphicId = EnsureHexPrefix(it.GraphicId), GridX = gx, GridY = gy, Z = it.Z, Flags = it.Flags, IsoPosition = iso, Layer = nextLayer++, Scale = it.Scale, Rotation = it.Rotation, FlipHorizontal = it.FlipHorizontal, FlipVertical = it.FlipVertical, PixelOffsetX = it.PixelOffsetX, PixelOffsetY = it.PixelOffsetY, SkewTopLeft = it.SkewTopLeft, SkewTopRight = it.SkewTopRight, SkewBottomRight = it.SkewBottomRight, SkewBottomLeft = it.SkewBottomLeft });
                     }
                     catch { }
                 }
@@ -968,6 +990,34 @@ namespace MeesaMultisMaker
             public int Width { get; set; }
             public int Height { get; set; }
             public PlacedObject SourceObject { get; set; }
+            // Per-placement transforms (new manifest columns; default to identity
+            // so old 9-column rows load unchanged).
+            public float Scale { get; set; } = 1f;
+            public float Rotation { get; set; }
+            public bool FlipHorizontal { get; set; }
+            public bool FlipVertical { get; set; }
+            public int PixelOffsetX { get; set; }
+            public int PixelOffsetY { get; set; }
+            public PointF SkewTopLeft { get; set; } = PointF.Empty;
+            public PointF SkewTopRight { get; set; } = PointF.Empty;
+            public PointF SkewBottomRight { get; set; } = PointF.Empty;
+            public PointF SkewBottomLeft { get; set; } = PointF.Empty;
+        }
+
+        private static int ParseManifestInt(string[] parts, int index, int fallback)
+        {
+            if (parts == null || index < 0 || index >= parts.Length) return fallback;
+            int v;
+            if (int.TryParse(parts[index], NumberStyles.Integer, CultureInfo.InvariantCulture, out v)) return v;
+            return fallback;
+        }
+
+        private static float ParseManifestFloat(string[] parts, int index, float fallback)
+        {
+            if (parts == null || index < 0 || index >= parts.Length) return fallback;
+            float v;
+            if (float.TryParse(parts[index], NumberStyles.Float, CultureInfo.InvariantCulture, out v)) return v;
+            return fallback;
         }
 
         private class BatchSettings
@@ -1024,7 +1074,10 @@ namespace MeesaMultisMaker
                     if (!int.TryParse(parts[6], NumberStyles.Integer, CultureInfo.InvariantCulture, out flags)) flags = 0;
                     if (!int.TryParse(parts[7], NumberStyles.Integer, CultureInfo.InvariantCulture, out w)) w = 0;
                     if (!int.TryParse(parts[8], NumberStyles.Integer, CultureInfo.InvariantCulture, out h)) h = 0;
-                    items.Add(new AiComponentItem { File = parts[0], GraphicId = parts[1], GridX = gx, GridY = gy, Z = z, Layer = layer, Flags = flags, Width = w, Height = h });
+                    float bScale = ParseManifestFloat(parts, 9, 1f);
+                    float bRot = ParseManifestFloat(parts, 10, 0f);
+                    if (bScale <= 0f || float.IsNaN(bScale) || float.IsInfinity(bScale)) bScale = 1f;
+                    items.Add(new AiComponentItem { File = parts[0], GraphicId = parts[1], GridX = gx, GridY = gy, Z = z, Layer = layer, Flags = flags, Width = w, Height = h, Scale = bScale, Rotation = bRot, FlipHorizontal = ParseManifestInt(parts, 11, 0) != 0, FlipVertical = ParseManifestInt(parts, 12, 0) != 0, PixelOffsetX = ParseManifestInt(parts, 13, 0), PixelOffsetY = ParseManifestInt(parts, 14, 0), SkewTopLeft = new PointF(ParseManifestFloat(parts, 15, 0f), ParseManifestFloat(parts, 16, 0f)), SkewTopRight = new PointF(ParseManifestFloat(parts, 17, 0f), ParseManifestFloat(parts, 18, 0f)), SkewBottomRight = new PointF(ParseManifestFloat(parts, 19, 0f), ParseManifestFloat(parts, 20, 0f)), SkewBottomLeft = new PointF(ParseManifestFloat(parts, 21, 0f), ParseManifestFloat(parts, 22, 0f)) });
                 }
                 if (items.Count == 0) { MessageBox.Show("Manifest contained no items.", "Batch Img2Img", MessageBoxButtons.OK, MessageBoxIcon.Information); return; }
                 var settings = GetAISettingsFromPanel();
@@ -1046,7 +1099,7 @@ namespace MeesaMultisMaker
                 Directory.CreateDirectory(outputDir);
                 manifestOut.Add("# AI Component Manifest (TSV)");
                 manifestOut.Add($"# generatedUtc={DateTime.UtcNow:o}");
-                manifestOut.Add("file\tgraphicId\tgridX\tgridY\tz\tlayer\tflags\twidth\theight");
+                manifestOut.Add("file\tgraphicId\tgridX\tgridY\tz\tlayer\tflags\twidth\theight\tscale\trotation\tflipH\tflipV\tpixOffX\tpixOffY\tskewTLx\tskewTLy\tskewTRx\tskewTRy\tskewBRx\tskewBRy\tskewBLx\tskewBLy");
             }
 
             int success = 0;
@@ -1143,7 +1196,13 @@ namespace MeesaMultisMaker
                                     {
                                         var outPath = Path.Combine(outputDir, item.File);
                                         resizedBack.Save(outPath, ImageFormat.Png);
-                                        manifestOut.Add($"{item.File}\t{item.GraphicId}\t{item.GridX}\t{item.GridY}\t{item.Z}\t{item.Layer}\t{item.Flags}\t{origW}\t{origH}");
+                                        manifestOut.Add(string.Format(CultureInfo.InvariantCulture,
+                                            "{0}\t{1}\t{2}\t{3}\t{4}\t{5}\t{6}\t{7}\t{8}\t{9}\t{10}\t{11}\t{12}\t{13}\t{14}\t{15}\t{16}\t{17}\t{18}\t{19}\t{20}\t{21}\t{22}",
+                                            item.File, item.GraphicId, item.GridX, item.GridY, item.Z, item.Layer, item.Flags, origW, origH,
+                                            item.Scale, item.Rotation, item.FlipHorizontal ? 1 : 0, item.FlipVertical ? 1 : 0,
+                                            item.PixelOffsetX, item.PixelOffsetY,
+                                            item.SkewTopLeft.X, item.SkewTopLeft.Y, item.SkewTopRight.X, item.SkewTopRight.Y,
+                                            item.SkewBottomRight.X, item.SkewBottomRight.Y, item.SkewBottomLeft.X, item.SkewBottomLeft.Y));
                                     }
                                 }
                             }

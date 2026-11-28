@@ -28,8 +28,9 @@ namespace MeesaMultisMaker.ThreeD
 
     /// <summary>
     /// Minimal PLY reader for gaussian-splat clouds (as written by ComfyUI
-    /// SplatToFile3D) and plain colored point clouds. Supports ascii and
-    /// binary_little_endian with per-vertex float/uchar properties.
+    /// SplatToFile3D) and plain colored point clouds. Supports ascii,
+    /// binary_little_endian and binary_big_endian with per-vertex
+    /// float/uchar properties.
     /// </summary>
     public class PlySplatModel
     {
@@ -97,8 +98,7 @@ namespace MeesaMultisMaker.ThreeD
                 }
 
                 if (vertexCount <= 0) throw new Exception("PLY has no vertices.");
-                if (format == "binary_big_endian")
-                    throw new Exception("PLY binary_big_endian is not supported.");
+                bool isBigEndian = format == "binary_big_endian";
 
                 // Column indices we care about.
                 int ix = IndexOf(props, "x"), iy = IndexOf(props, "y"), iz = IndexOf(props, "z");
@@ -160,7 +160,7 @@ namespace MeesaMultisMaker.ThreeD
                         {
                             double[] vals = new double[n];
                             for (int p = 0; p < n; p++)
-                                vals[p] = ReadBinary(br, props[p].Type);
+                                vals[p] = ReadBinary(br, props[p].Type, isBigEndian);
                             float x = (float)vals[ix], y = (float)vals[iy], z = (float)vals[iz];
                             byte r = 200, g = 200, bl = 200;
                             if (hasRgb)
@@ -418,6 +418,36 @@ namespace MeesaMultisMaker.ThreeD
 
         private static double ReadBinary(BinaryReader br, string type)
         {
+            return ReadBinary(br, type, false);
+        }
+
+        private static double ReadBinary(BinaryReader br, string type, bool bigEndian)
+        {
+            if (!bigEndian)
+            {
+                switch (type)
+                {
+                    case "char":
+                    case "int8": return br.ReadSByte();
+                    case "uchar":
+                    case "uint8": return br.ReadByte();
+                    case "short":
+                    case "int16": return br.ReadInt16();
+                    case "ushort":
+                    case "uint16": return br.ReadUInt16();
+                    case "int":
+                    case "int32": return br.ReadInt32();
+                    case "uint":
+                    case "uint32": return br.ReadUInt32();
+                    case "float":
+                    case "float32": return br.ReadSingle();
+                    case "double":
+                    case "float64": return br.ReadDouble();
+                    default: return br.ReadSingle();
+                }
+            }
+            // Big-endian: single bytes need no swap; multi-byte values are
+            // read as raw bytes and reversed to host (little-endian) order.
             switch (type)
             {
                 case "char":
@@ -425,19 +455,28 @@ namespace MeesaMultisMaker.ThreeD
                 case "uchar":
                 case "uint8": return br.ReadByte();
                 case "short":
-                case "int16": return br.ReadInt16();
+                case "int16": return BitConverter.ToInt16(ReadReversed(br, 2), 0);
                 case "ushort":
-                case "uint16": return br.ReadUInt16();
+                case "uint16": return BitConverter.ToUInt16(ReadReversed(br, 2), 0);
                 case "int":
-                case "int32": return br.ReadInt32();
+                case "int32": return BitConverter.ToInt32(ReadReversed(br, 4), 0);
                 case "uint":
-                case "uint32": return br.ReadUInt32();
+                case "uint32": return BitConverter.ToUInt32(ReadReversed(br, 4), 0);
                 case "float":
-                case "float32": return br.ReadSingle();
+                case "float32": return BitConverter.ToSingle(ReadReversed(br, 4), 0);
                 case "double":
-                case "float64": return br.ReadDouble();
-                default: return br.ReadSingle();
+                case "float64": return BitConverter.ToDouble(ReadReversed(br, 8), 0);
+                default: return BitConverter.ToSingle(ReadReversed(br, 4), 0);
             }
+        }
+
+        private static byte[] ReadReversed(BinaryReader br, int count)
+        {
+            byte[] buf = br.ReadBytes(count);
+            if (buf == null || buf.Length != count)
+                throw new EndOfStreamException("Unexpected end of PLY binary_big_endian data.");
+            Array.Reverse(buf);
+            return buf;
         }
 
         /// <summary>

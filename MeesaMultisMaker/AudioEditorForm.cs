@@ -169,6 +169,7 @@ namespace MeesaMultisMaker
         private TextBox promptSfxBox, promptMusicBox, promptVoiceBox;
         private TextBox negSfxBox, negMusicBox;
         private NumericUpDown durSfxNum, durMusicNum, seedSfxNum, seedMusicNum, seedVoiceNum, stepsSfxNum, stepsMusicNum;
+        private ComboBox _sfxVariantBox, _musicVariantBox, _voiceVariantBox;
         private CheckBox repromptSfxChk, repromptMusicChk;
         private CheckBox autoQueueSfxChk, autoQueueMusicChk;
         private TextBox langVoiceBox;
@@ -385,8 +386,7 @@ namespace MeesaMultisMaker
         #region UI construction
 
         private void InitializeComponent()
-        {
-            Text = "Audio Editor - SFX / Music / Voice (ComfyUI + UO sound.mul)";
+        {            Text = "Audio Editor - SFX / Music / Voice (ComfyUI + UO sound.mul)";
             Width = 1220;
             Height = 800;
             StartPosition = FormStartPosition.CenterScreen;
@@ -420,12 +420,12 @@ namespace MeesaMultisMaker
                 "sword swing whoosh, clean metallic tone. Length: 2 seconds",
                 out promptSfxBox, out negSfxBox, "muffled, distorted, clipping, echo, low quality",
                 out durSfxNum, out seedSfxNum, out stepsSfxNum,
-                out repromptSfxChk, out autoQueueSfxChk, 5, true);
+                out repromptSfxChk, out autoQueueSfxChk, 5, true, out _sfxVariantBox);
             modeMusicPanel = BuildGenPanel(left, y, "Music prompt:",
                 "dark ambient dungeon loop, low drones, sparse percussion. Length: 30 seconds",
                 out promptMusicBox, out negMusicBox, "vocals, lyrics, talking, abrupt ending, low quality",
                 out durMusicNum, out seedMusicNum, out stepsMusicNum,
-                out repromptMusicChk, out autoQueueMusicChk, 30, true);
+                out repromptMusicChk, out autoQueueMusicChk, 30, true, out _musicVariantBox);
             modeVoicePanel = BuildVoicePanel(left, y);
             modeWatcherPanel = BuildWatcherPanel(left, y);
             modeLibraryPanel = BuildLibraryPanel(left, y);
@@ -693,7 +693,8 @@ namespace MeesaMultisMaker
             out TextBox promptBox, out TextBox negBox, string negDefault,
             out NumericUpDown durNum, out NumericUpDown seedNum,
             out NumericUpDown stepsNum, out CheckBox repromptChk,
-            out CheckBox autoQueueChk, int durDefault, bool showSteps)
+            out CheckBox autoQueueChk, int durDefault, bool showSteps,
+            out ComboBox variantBox)
         {
             var p = new Panel { Location = new Point(0, y), Width = 340, Height = 284 };
             left.Controls.Add(p);
@@ -774,12 +775,39 @@ namespace MeesaMultisMaker
                 }
                 catch { }
                 ly += 26;
+                p.Controls.Add(MakeLabel("Engine:", 10, ly + 4, 60, 20));
+                variantBox = new ComboBox
+                {
+                    Location = new Point(72, ly), Width = 258, Height = 21,
+                    DropDownStyle = ComboBoxStyle.DropDownList
+                };
+                variantBox.Items.AddRange(new object[]
+                {
+                    "Stable Audio (base)",
+                    "Stable Audio 5M batch",
+                    "UO Music replace",
+                    "UO SFX replace",
+                    "Foley Artist",
+                    "Wasp Ollama"
+                });
+                variantBox.SelectedIndex = 0;
+                p.Controls.Add(variantBox);
+                try
+                {
+                    var tip3 = new ToolTip { ShowAlways = true };
+                    tip3.SetToolTip(variantBox, "Which built-in audio graph to queue. Base = the standard Stable Audio graph; the rest are the orphaned built-in variants (5M/UO/Foley/Wasp) now exposed here.");
+                }
+                catch { }
+                ly += 28;
             }
             else
             {
                 stepsNum = new NumericUpDown { Minimum = 1, Maximum = 200, Value = 8, Visible = false };
                 repromptChk = null;
                 autoQueueChk = null;
+                variantBox = new ComboBox { Visible = false };
+                variantBox.Items.Add("Stable Audio (base)");
+                variantBox.SelectedIndex = 0;
             }
             return p;
         }
@@ -893,6 +921,30 @@ namespace MeesaMultisMaker
             p.Controls.Add(MakeLabel("Lang:", 170, ly + 4, 40, 20));
             langVoiceBox = new TextBox { Location = new Point(212, ly), Width = 118, Height = 20, Text = "Auto" };
             p.Controls.Add(langVoiceBox);
+            ly += 28;
+            p.Controls.Add(MakeLabel("Engine:", 10, ly + 4, 62, 20));
+            _voiceVariantBox = new ComboBox
+            {
+                Location = new Point(76, ly), Width = 254, Height = 21,
+                DropDownStyle = ComboBoxStyle.DropDownList
+            };
+            _voiceVariantBox.Items.AddRange(new object[]
+            {
+                "Clone (default)",
+                "9-Second Clone",
+                "Perfect Clone",
+                "Perfect Design",
+                "25s Design+Prompt",
+                "Design Example"
+            });
+            _voiceVariantBox.SelectedIndex = 0;
+            p.Controls.Add(_voiceVariantBox);
+            try
+            {
+                var vtip = new ToolTip { ShowAlways = true };
+                vtip.SetToolTip(_voiceVariantBox, "Which built-in voice graph to queue. Default follows the Clone/Design toggle; the rest pin a specific orphaned voice variant.");
+            }
+            catch { }
             ly += 28;
             SetVoiceMode(0);
             return p;
@@ -2227,6 +2279,7 @@ namespace MeesaMultisMaker
         private int _runMode;
         private string _runPrompt, _runLang, _runRefLocal, _runInstruct, _runNegative;
         private int _runVoiceMode;
+        private string _runSfxVariant = "base", _runMusicVariant = "base", _runVoiceVariant = "clone";
 
         // Radio (AutoQueue) state: while the mode checkbox is on, finished
         // songs auto-play and the next one generates in the background, so
@@ -2272,6 +2325,9 @@ namespace MeesaMultisMaker
             try
             {
                 _runMode = mode;
+                _runSfxVariant = SfxVariantKey(_sfxVariantBox);
+                _runMusicVariant = SfxVariantKey(_musicVariantBox);
+                _runVoiceVariant = VoiceVariantKey(_voiceVariantBox);
                 if (mode == 0)
                 {
                     _runPrompt = promptSfxBox.Text.Trim();
@@ -2298,17 +2354,24 @@ namespace MeesaMultisMaker
                     if (_runPrompt.Length == 0) throw new Exception("Enter text to speak first.");
                     _runNegative = string.Empty;
                     _runVoiceMode = _voiceMode;
-                    if (_voiceMode == 1)
+                    // Capture both inputs up front: clone-family variants
+                    // need the ref clip, design-family variants need the
+                    // description, and the default follows the toggle.
+                    _runInstruct = _voiceInstructBox != null ? _voiceInstructBox.Text.Trim() : string.Empty;
+                    _runRefLocal = !string.IsNullOrEmpty(_refVoicePath) && File.Exists(_refVoicePath)
+                        ? _refVoicePath : null;
+                    if (IsVoiceDesignVariant(_runVoiceVariant))
                     {
-                        _runInstruct = _voiceInstructBox != null ? _voiceInstructBox.Text.Trim() : string.Empty;
+                        if (_runInstruct.Length == 0) throw new Exception("Describe the voice first.");
+                    }
+                    else if (_runVoiceVariant == "clone" && _voiceMode == 1)
+                    {
                         if (_runInstruct.Length == 0) throw new Exception("Describe the voice first.");
                         _runRefLocal = null;
                     }
                     else
                     {
                         _runInstruct = string.Empty;
-                        _runRefLocal = !string.IsNullOrEmpty(_refVoicePath) && File.Exists(_refVoicePath)
-                            ? _refVoicePath : null;
                     }
                     _runSeed = (long)seedVoiceNum.Value;
                     _runLang = langVoiceBox.Text.Trim();
@@ -2328,6 +2391,217 @@ namespace MeesaMultisMaker
                 return false;
             }
         }
+
+        #region Orphaned variant dispatch (UI dropdowns)
+
+        /// <summary>
+        /// Map the SFX/Music engine dropdown to a variant key. Index-based
+        /// (not text-based) so reworded labels cannot break dispatch.
+        /// </summary>
+        private static string SfxVariantKey(ComboBox box)
+        {
+            try
+            {
+                int i = box != null ? box.SelectedIndex : 0;
+                switch (i)
+                {
+                    case 1: return "5mil";
+                    case 2: return "uomusic";
+                    case 3: return "uosfx";
+                    case 4: return "foley";
+                    case 5: return "wasp";
+                    default: return "base";
+                }
+            }
+            catch { return "base"; }
+        }
+
+        private static string VoiceVariantKey(ComboBox box)
+        {
+            try
+            {
+                int i = box != null ? box.SelectedIndex : 0;
+                switch (i)
+                {
+                    case 1: return "9second";
+                    case 2: return "perfectclone";
+                    case 3: return "perfectdesign";
+                    case 4: return "25s";
+                    case 5: return "designexample";
+                    default: return "clone";
+                }
+            }
+            catch { return "clone"; }
+        }
+
+        private static bool IsVoiceDesignVariant(string variant)
+        {
+            return string.Equals(variant, "perfectdesign", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(variant, "25s", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(variant, "designexample", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static long NewVariantSeed(long seed)
+        {
+            if (seed >= 0) return seed;
+            var rnd = new Random();
+            long s = ((long)(uint)rnd.Next() << 32) | (long)(uint)rnd.Next();
+            return s < 0 ? -s : s;
+        }
+
+        /// <summary>
+        /// Build a text-to-audio run from the selected orphaned variant.
+        /// Base delegates to AudioWorkflow.BuildTextToAudio; the rest call
+        /// each variant's CreateWorkflow directly with the same prompt /
+        /// duration / seed / steps / reprompt / category / negative plumbing
+        /// and the saver prefix pinned to a short server id.
+        /// </summary>
+        internal static AudioWorkflow.BuildResult BuildTextVariant(string variant,
+            string prompt, double durationSec, long seed, int steps,
+            bool useReprompt, string category, string negativePrompt)
+        {
+            if (string.IsNullOrEmpty(variant) || variant == "base")
+                return AudioWorkflow.BuildTextToAudio(prompt, durationSec, seed,
+                    steps, useReprompt, category, negativePrompt);
+            if (string.IsNullOrEmpty(prompt))
+                throw new Exception("Enter a prompt first.");
+            if (durationSec < 1) durationSec = 1;
+            if (durationSec > 600) durationSec = 600;
+            seed = NewVariantSeed(seed);
+            if (steps < 1) steps = 1;
+            if (string.IsNullOrEmpty(category)) category = "Music";
+            string serverPrefix = AudioWorkflow.NewAudioId(category);
+            string v = variant.ToLowerInvariant();
+            string json;
+            int count;
+            string tag;
+            if (v == "5mil")
+            {
+                json = StableAudio5MilWorkflow.CreateWorkflow(prompt,
+                    negativePrompt ?? string.Empty, durationSec, seed, steps,
+                    useReprompt, category, 0, null, null, serverPrefix);
+                count = StableAudio5MilWorkflow.NodeCount(useReprompt, true, true);
+                tag = "audio-5mil";
+            }
+            else if (v == "uomusic")
+            {
+                json = StableAudioUoMusicWorkflow.CreateWorkflow(prompt,
+                    negativePrompt ?? string.Empty, durationSec, seed, steps,
+                    useReprompt, category, 0, null, null, serverPrefix);
+                count = StableAudioUoMusicWorkflow.NodeCount(useReprompt, true, true);
+                tag = "audio-uomusic";
+            }
+            else if (v == "uosfx")
+            {
+                json = StableAudioUoSfxWorkflow.CreateWorkflow(prompt,
+                    negativePrompt ?? string.Empty, durationSec, seed, steps,
+                    useReprompt, category, 0, null, null, serverPrefix);
+                count = StableAudioUoSfxWorkflow.NodeCount(useReprompt, true, true);
+                tag = "audio-uosfx";
+            }
+            else if (v == "foley")
+            {
+                json = FoleyArtistWorkflow.CreateWorkflow(prompt,
+                    negativePrompt ?? string.Empty, durationSec, seed, steps,
+                    useReprompt, category, 0, null, serverPrefix);
+                count = FoleyArtistWorkflow.NodeCount(useReprompt);
+                tag = "audio-foley";
+            }
+            else if (v == "wasp")
+            {
+                json = WaspOllamaWorkflow.CreateWorkflow(prompt,
+                    negativePrompt ?? string.Empty, durationSec, seed, steps,
+                    useReprompt, category, -1, null, null, serverPrefix);
+                count = WaspOllamaWorkflow.NodeCount(useReprompt);
+                tag = "audio-wasp";
+            }
+            else
+            {
+                return AudioWorkflow.BuildTextToAudio(prompt, durationSec, seed,
+                    steps, useReprompt, category, negativePrompt);
+            }
+            return new AudioWorkflow.BuildResult
+            {
+                PromptJson = json,
+                Seed = seed,
+                FormatNote = tag + " (" + count + " nodes" +
+                    (useReprompt ? ", reprompt on" : ", reprompt off") + ")",
+                ServerPrefix = serverPrefix
+            };
+        }
+
+        /// <summary>
+        /// Build a voice run from the selected orphaned voice variant.
+        /// Clone-family variants take the uploaded ref clip (template
+        /// default when null); design-family variants take the instruct
+        /// description instead. Seed/language defaults mirror the builders.
+        /// </summary>
+        internal static AudioWorkflow.BuildResult BuildVoiceVariant(string variant,
+            string text, string instruct, long seed, string language,
+            string refAudioServerName)
+        {
+            if (string.IsNullOrEmpty(text))
+                throw new Exception("Enter text to speak first.");
+            string v = string.IsNullOrEmpty(variant) ? "clone" : variant.ToLowerInvariant();
+            if (v == "9second" || v == "perfectclone")
+            {
+                seed = NewVariantSeed(seed);
+                if (string.IsNullOrEmpty(language)) language = "Auto";
+                string json = v == "9second"
+                    ? NineSecondCloneWorkflow.CreateWorkflow(text, language, refAudioServerName, seed)
+                    : PerfectVoiceCloneWorkflow.CreateWorkflow(text, language, refAudioServerName, seed);
+                int count = v == "9second" ? NineSecondCloneWorkflow.NODE_COUNT : PerfectVoiceCloneWorkflow.NODE_COUNT;
+                return new AudioWorkflow.BuildResult
+                {
+                    PromptJson = json,
+                    Seed = seed,
+                    FormatNote = "voice-" + v + " (" + count + " nodes)",
+                    ServerPrefix = string.Empty
+                };
+            }
+            if (v == "perfectdesign" || v == "25s" || v == "designexample")
+            {
+                if (string.IsNullOrEmpty(instruct))
+                    throw new Exception("Describe the voice first.");
+                seed = NewVariantSeed(seed);
+                if (v == "perfectdesign")
+                {
+                    return new AudioWorkflow.BuildResult
+                    {
+                        PromptJson = PerfectVoiceDesignWorkflow.CreateWorkflow(
+                            text, instruct, language, seed),
+                        Seed = seed,
+                        FormatNote = "voice-perfectdesign (" +
+                            PerfectVoiceDesignWorkflow.NODE_COUNT + " nodes)",
+                        ServerPrefix = string.Empty
+                    };
+                }
+                if (v == "25s")
+                {
+                    return new AudioWorkflow.BuildResult
+                    {
+                        PromptJson = Qwen25SecWorkflow.CreateWorkflow(
+                            text, instruct, language, seed),
+                        Seed = seed,
+                        FormatNote = "voice-25s (" +
+                            Qwen25SecWorkflow.NODE_COUNT + " nodes)",
+                        ServerPrefix = string.Empty
+                    };
+                }
+                return new AudioWorkflow.BuildResult
+                {
+                    PromptJson = VoiceDesignExampleWorkflow.CreateWorkflow(
+                        text, instruct, text, language, language, seed, seed),
+                    Seed = seed,
+                    FormatNote = "voice-designexample (" +
+                        VoiceDesignExampleWorkflow.NODE_COUNT + " nodes)",
+                    ServerPrefix = string.Empty
+                };
+            }
+            return null; // "clone": caller follows the Clone/Design toggle.
+        }
+
+        #endregion
 
         private void LaunchRun()
         {
@@ -2451,33 +2725,65 @@ namespace MeesaMultisMaker
             try
             {
                 AudioWorkflow.BuildResult built;
-                if (_runMode == 2 && _runVoiceMode == 1)
+                if (_runMode == 2)
                 {
-                    built = AudioWorkflow.BuildVoiceDesign(_runPrompt, _runInstruct,
-                        _runSeed, _runLang);
-                }
-                else if (_runMode == 2)
-                {
-                    // Voice ref clip uploads first so LoadAudio points at it.
-                    string refServer = null;
-                    if (!string.IsNullOrEmpty(_runRefLocal) && File.Exists(_runRefLocal))
+                    string vv = string.IsNullOrEmpty(_runVoiceVariant) ? "clone" : _runVoiceVariant;
+                    bool clonePin = string.Equals(vv, "9second", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(vv, "perfectclone", StringComparison.OrdinalIgnoreCase);
+                    if (clonePin)
                     {
-                        SetStatus("Uploading reference voice...", HolographicTheme.BlueAccent);
-                        byte[] rb = File.ReadAllBytes(_runRefLocal);
-                        refServer = await _comfy.UploadAudio(rb, Path.GetFileName(_runRefLocal));
-                        Log("Reference voice uploaded as: " + refServer + ".");
+                        // Clone-family pin: ref clip uploads first so
+                        // LoadAudio points at it (template default when
+                        // no ref is set).
+                        string refServer = null;
+                        if (!string.IsNullOrEmpty(_runRefLocal) && File.Exists(_runRefLocal))
+                        {
+                            SetStatus("Uploading reference voice...", HolographicTheme.BlueAccent);
+                            byte[] rb = File.ReadAllBytes(_runRefLocal);
+                            refServer = await _comfy.UploadAudio(rb, Path.GetFileName(_runRefLocal));
+                            Log("Reference voice uploaded as: " + refServer + ".");
+                        }
+                        else
+                        {
+                            Log("No reference voice set: using the template default.");
+                        }
+                        built = BuildVoiceVariant(vv, _runPrompt,
+                            _runInstruct, _runSeed, _runLang, refServer);
+                    }
+                    else if (IsVoiceDesignVariant(vv))
+                    {
+                        built = BuildVoiceVariant(vv, _runPrompt,
+                            _runInstruct, _runSeed, _runLang, null);
+                    }
+                    else if (_runVoiceMode == 1)
+                    {
+                        built = AudioWorkflow.BuildVoiceDesign(_runPrompt, _runInstruct,
+                            _runSeed, _runLang);
                     }
                     else
                     {
-                        Log("No reference voice set: using the template default.");
+                        // Voice ref clip uploads first so LoadAudio points at it.
+                        string refServer = null;
+                        if (!string.IsNullOrEmpty(_runRefLocal) && File.Exists(_runRefLocal))
+                        {
+                            SetStatus("Uploading reference voice...", HolographicTheme.BlueAccent);
+                            byte[] rb = File.ReadAllBytes(_runRefLocal);
+                            refServer = await _comfy.UploadAudio(rb, Path.GetFileName(_runRefLocal));
+                            Log("Reference voice uploaded as: " + refServer + ".");
+                        }
+                        else
+                        {
+                            Log("No reference voice set: using the template default.");
+                        }
+                        built = AudioWorkflow.BuildVoiceClone(_runPrompt,
+                            _runSeed, refServer, _runLang);
                     }
-                    built = AudioWorkflow.BuildVoiceClone(_runPrompt,
-                        _runSeed, refServer, _runLang);
                 }
                 else
                 {
                     string category = _runMode == 0 ? "SFX" : "Music";
-                    built = AudioWorkflow.BuildTextToAudio(_runPrompt,
+                    string variant = _runMode == 0 ? _runSfxVariant : _runMusicVariant;
+                    built = BuildTextVariant(variant, _runPrompt,
                         _runDuration, _runSeed, _runSteps, _runReprompt, category, _runNegative);
                 }
                 Log(kind + " graph (" + built.FormatNote + "), seed=" + built.Seed + ".");

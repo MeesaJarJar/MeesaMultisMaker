@@ -66,6 +66,9 @@ namespace MeesaMultisMaker.Audio
         public const double REPROMPT_MIN_P = 0.05;
         public const double REPROMPT_REPETITION_PENALTY = 1.05;
 
+        /// <summary>Config-bound reprompt length (AppConfig.RepromptMaxLength, const as fallback).</summary>
+        internal static int EffectiveRepromptMaxLength { get { return AppConfig.EffectiveRepromptMax(REPROMPT_MAX_LENGTH); } }
+
         private const string PromptTemplate38 = "SYSTEM_PROMPTS\n\nInput: USER_INPUT\nTarget audio length: AUDIO_LENGTH seconds.\nOutput:";
 
         // Full JsonExtractString system-prompt JSON, frozen from inner node 49.
@@ -124,7 +127,7 @@ namespace MeesaMultisMaker.Audio
                 "    \"inputs\": {\n" +
                 "      \"clip\": [\"sg52_29\", 0],\n" +
                 "      \"prompt\": [\"sg52_40\", 0],\n" +
-                "      \"max_length\": " + REPROMPT_MAX_LENGTH.ToString(inv) + ",\n" +
+                "      \"max_length\": " + EffectiveRepromptMaxLength.ToString(inv) + ",\n" +
                 "      \"sampling_mode\": \"on\",\n" +
                 "      \"sampling_mode.temperature\": " + REPROMPT_TEMPERATURE.ToString(inv) + ",\n" +
                 "      \"sampling_mode.top_k\": " + REPROMPT_TOP_K.ToString(inv) + ",\n" +
@@ -1311,8 +1314,8 @@ namespace MeesaMultisMaker.Audio
             if (ollamaSeed < 0) ollamaSeed = RandomSeed() & 0x7FFFFFFFL;
             if (steps < 1) steps = DEFAULT_STEPS;
             if (string.IsNullOrEmpty(category)) category = DEFAULT_CATEGORY;
-            if (string.IsNullOrEmpty(ollamaUrl)) ollamaUrl = DEFAULT_OLLAMA_URL;
-            if (string.IsNullOrEmpty(ollamaModel)) ollamaModel = DEFAULT_OLLAMA_MODEL;
+            if (string.IsNullOrEmpty(ollamaUrl)) ollamaUrl = AppConfig.EffectiveOllamaUrl(DEFAULT_OLLAMA_URL);
+            if (string.IsNullOrEmpty(ollamaModel)) ollamaModel = AppConfig.EffectiveOllamaModel(DEFAULT_OLLAMA_MODEL);
             if (string.IsNullOrEmpty(saverPrefix)) saverPrefix = DEFAULT_SAVER_PREFIX;
             if (string.IsNullOrWhiteSpace(ckptName)) ckptName = DEFAULT_CKPT;
             if (string.IsNullOrWhiteSpace(saClip)) saClip = DEFAULT_SA_CLIP;

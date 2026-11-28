@@ -25,7 +25,7 @@ The Animation Editor is a comprehensive tool for viewing, playing, editing, and 
 
 ### Editing Tools
 - **Replace Single Frame**: Swap individual frames with custom images
-- **Import Frames**: Load external images as animation frames (coming soon)
+- **Import Frames**: Load external images as animation frames (clipboard image or sprite-sheet file, split via the built-in splitter dialog)
 - **Save to MUL**: Write modified animations back to MUL files with automatic backup
 
 ## Interface Layout
@@ -174,7 +174,7 @@ The Animation Editor is a comprehensive tool for viewing, playing, editing, and 
 
 1. Export frames for multiple animations
 2. Edit frames in external image editor (Photoshop, GIMP, etc.)
-3. Use "Import Frames" to reload modified images (coming soon)
+3. Use "Import Frames" to reload the modified images (paste from clipboard or pick a sprite-sheet file, then split)
 4. Save each animation back to MUL files
 
 ## Technical Details

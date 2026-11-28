@@ -41,6 +41,10 @@ namespace MeesaMultisMaker.ComfyUI
         /// <summary>ImageScaleToTotalPixels input_config max is 16.0MP — cap here so 4096x4096 clamps instead of failing validation.</summary>
         public const double MAX_MEGAPIXELS = 16.0;
 
+        /// <summary>Config-bound effective caps (AppConfig.MaxDimension/MaxMegapixels, consts as fallbacks).</summary>
+        public static int EffectiveMaxDimension { get { return AppConfig.EffectiveMaxDimension(MAX_DIMENSION); } }
+        public static double EffectiveMaxMegapixels { get { return AppConfig.EffectiveMaxMegapixels(MAX_MEGAPIXELS); } }
+
         // Fixed by the user's workflow: 4 steps, cfg 1.0. No denoise input exists
         // on this reference-edit graph, so the old MIN_STEPS/EffectiveSteps
         // (min-8) helper and all denoise plumbing were removed.
@@ -72,17 +76,19 @@ namespace MeesaMultisMaker.ComfyUI
             vaeName = EscapeJson(string.IsNullOrWhiteSpace(vaeName) ? DEFAULT_VAE : vaeName);
             samplerName = EscapeJson(string.IsNullOrWhiteSpace(samplerName) ? "euler" : samplerName);
 
-            // Respect whatever the user set, capped at MAX_DIMENSION (4096).
+            // Respect whatever the user set, capped at the effective max dimension.
             // Minimums unchanged: 16px floor, 1024 fallback for non-positive input.
+            int maxDim = EffectiveMaxDimension;
+            double maxMp = EffectiveMaxMegapixels;
             int reqW = Math.Max(16, width <= 0 ? 1024 : width);
             int reqH = Math.Max(16, height <= 0 ? 1024 : height);
-            reqW = Math.Min(MAX_DIMENSION, reqW);
-            reqH = Math.Min(MAX_DIMENSION, reqH);
+            reqW = Math.Min(maxDim, reqW);
+            reqH = Math.Min(maxDim, reqH);
             double megapixels = reqW * (double)reqH / 1000000.0;
             if (double.IsNaN(megapixels) || double.IsInfinity(megapixels))
                 megapixels = 0.2;
-            // Node 129 (ImageScaleToTotalPixels) enforces megapixels max 16.0 — clamp here.
-            megapixels = Math.Max(0.1, Math.Min(MAX_MEGAPIXELS, megapixels));
+            // Node 129 (ImageScaleToTotalPixels) enforces megapixels max — clamp here.
+            megapixels = Math.Max(0.1, Math.Min(maxMp, megapixels));
 
             var inv = CultureInfo.InvariantCulture;
             string mpStr = megapixels.ToString("0.###", inv);

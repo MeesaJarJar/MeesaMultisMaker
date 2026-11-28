@@ -118,7 +118,9 @@ namespace MeesaMultisMaker
         // Undo/Redo
         private Stack<List<PlacedGump>> undoStack = new Stack<List<PlacedGump>>();
         private Stack<List<PlacedGump>> redoStack = new Stack<List<PlacedGump>>();
-        private const int MAX_UNDO = 20;
+        /// <summary>Undo depth; bound to AppConfig.MaxUndo (const kept as fallback).</summary>
+        private const int MAX_UNDO_FALLBACK = 20;
+        private static int MAX_UNDO { get { return AppConfig.EffectiveMaxUndo(MAX_UNDO_FALLBACK); } }
 
         // UI Controls
         private SplitContainer mainSplit;

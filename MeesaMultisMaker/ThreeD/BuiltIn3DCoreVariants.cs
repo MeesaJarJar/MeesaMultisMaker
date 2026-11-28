@@ -913,7 +913,8 @@ namespace MeesaMultisMaker.ThreeD
                     "      \"quality_threshold\": 0,\n" +
                     "      \"bake_texture\": true,\n" +
                     "      \"texture_size\": 2048,\n" +
-                    "      \"flip_faces\": false\n" +
+                    "      \"flip_faces\": false,\n" +
+                    "      \"poisson_max_faces\": 80000\n" +
                     "    },\n" +
                     "    \"class_type\": \"JarJarSplatToMesh\"\n" +
                     "  }");

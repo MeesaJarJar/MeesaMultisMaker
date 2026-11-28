@@ -6548,12 +6548,14 @@ Event rewards
 Special event decorations";
         private static readonly string DEFAULT_PROMPT = @"You are a visual description linguistic vocabulary expert. Generate ONE random medieval object. Start with its name, followed by a concise visual description of its appearance. Use keyword format with descriptive terms only. Do not include any preamble, introductory phrases, special punctuation, or Markdown. Do not include any other scenery. Output exactly ONE item, not a list. Do not repeat a previously used object. ";
 
-        public static string CreateWorkflow(string prompt = null, string systemPrompt = null, string model = DEFAULT_MODEL, string url = DEFAULT_URL, int keepAlive = 5, string keepAliveUnit = "minutes", long? seed = null, bool think = false, bool keepContext = false, string format = "text")
+        public static string CreateWorkflow(string prompt = null, string systemPrompt = null, string model = null, string url = null, int keepAlive = 5, string keepAliveUnit = "minutes", long? seed = null, bool think = false, bool keepContext = false, string format = "text")
         {
             prompt = EscapeJson(prompt ?? DEFAULT_PROMPT);
             systemPrompt = EscapeJson(systemPrompt ?? DEFAULT_SYSTEM_PROMPT);
-            model = EscapeJson(model ?? string.Empty);
-            url = EscapeJson(url ?? string.Empty);
+            if (string.IsNullOrEmpty(model)) model = AppConfig.EffectiveOllamaModel(DEFAULT_MODEL);
+            if (string.IsNullOrEmpty(url)) url = AppConfig.EffectiveOllamaUrl(DEFAULT_URL);
+            model = EscapeJson(model);
+            url = EscapeJson(url);
             keepAliveUnit = EscapeJson(keepAliveUnit ?? string.Empty);
             format = EscapeJson(format ?? string.Empty);
             string thinkJson = think ? "true" : "false";

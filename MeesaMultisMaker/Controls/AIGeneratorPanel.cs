@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Linq;
 using System.Net.Http;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -29,6 +30,7 @@ namespace MeesaMultisMaker.Controls
         private ComboBox samplerBox;
         private ComboBox schedulerBox;
         private ComboBox checkpointBox;
+        private ComboBox modeBox;
         private NumericUpDown widthUpDown;
         private NumericUpDown heightUpDown;
         
@@ -108,6 +110,12 @@ namespace MeesaMultisMaker.Controls
         public string Sampler => samplerBox.SelectedItem?.ToString() ?? "euler";
         public string Scheduler => schedulerBox.SelectedItem?.ToString() ?? "simple";
         public string Checkpoint => checkpointBox?.SelectedItem?.ToString() ?? Text2ImageWorkflow.DEFAULT_CHECKPOINT;
+        /// <summary>
+        /// Selected orphan-variant generation mode. Mirrors the workflow list
+        /// in ImageGeneratorForm; batch-regen consumers read this to pick the
+        /// matching BuiltInImageVariants.CreateWorkflow graph.
+        /// </summary>
+        public string GenerationMode => modeBox?.SelectedItem?.ToString() ?? "Image Generation";
         public int ResolutionWidth => (int)widthUpDown.Value;
         public int ResolutionHeight => (int)heightUpDown.Value;
         
@@ -211,6 +219,11 @@ namespace MeesaMultisMaker.Controls
                     checkpointBox.Visible = true;
                     checkpointBox.Enabled = false;
                 }
+                if (modeBox != null)
+                {
+                    modeBox.Visible = true;
+                    modeBox.Enabled = false;
+                }
 
                 // Hide ControlNet controls (ComfyUI only)
                 if (useControlNetCheckBox != null)
@@ -230,7 +243,7 @@ namespace MeesaMultisMaker.Controls
                     if (ctrl is Label lbl)
                     {
                         if (lbl.Text == "ComfyUI URL" || lbl.Text == "Checkpoint" ||
-                            lbl.Text == "Sampler" || lbl.Text == "Scheduler")
+                            lbl.Text == "Sampler" || lbl.Text == "Scheduler" || lbl.Text == "Mode")
                         {
                             lbl.Visible = lbl.Text != "ComfyUI URL";
                         }
@@ -267,6 +280,8 @@ namespace MeesaMultisMaker.Controls
                 if (schedulerBox != null) schedulerBox.Visible = true;
                 if (checkpointBox != null) checkpointBox.Visible = true;
                 if (checkpointBox != null) checkpointBox.Enabled = true;
+                if (modeBox != null) modeBox.Visible = true;
+                if (modeBox != null) modeBox.Enabled = true;
 
                 // Show ControlNet checkbox (panel depends on checkbox state)
                 if (useControlNetCheckBox != null)
@@ -283,7 +298,7 @@ namespace MeesaMultisMaker.Controls
                     if (ctrl is Label lbl)
                     {
                         if (lbl.Text == "ComfyUI URL" || lbl.Text == "Sampler" || 
-                            lbl.Text == "Scheduler" || lbl.Text == "Checkpoint")
+                            lbl.Text == "Scheduler" || lbl.Text == "Checkpoint" || lbl.Text == "Mode")
                         {
                             lbl.Visible = true;
                         }
@@ -1014,6 +1029,39 @@ namespace MeesaMultisMaker.Controls
             };
             panelTooltip.SetToolTip(refreshCkptBtn, "Refresh checkpoint list from ComfyUI server");
             contentPanel.Controls.Add(refreshCkptBtn);
+            y += 32;
+
+            // Generation mode row - exposes orphaned BuiltInImageVariants graphs
+            var lblMode = CreateThemedLabel("Mode", 5, y + 3, 70);
+            panelTooltip.SetToolTip(lblMode, "Generation workflow - exposes orphaned image variants (single/dual edit, sprite pipelines, seamless, upscale)");
+            contentPanel.Controls.Add(lblMode);
+
+            modeBox = CreateThemedComboBox(80, y, 145);
+            modeBox.Items.AddRange(new object[] {
+                "Image Generation",
+                "Image 2 Image Generation",
+                "Flux Klein Single Edit",
+                "Flux Klein Dual Edit (2 Images)",
+                "Flux Klein 2-Image Edit (Dual Branch)",
+                "Nat Example (HD 4k)",
+                "Nat Example 2 (Composite Preview)",
+                "UO Item Generate Fast",
+                "Autosegment Sprites",
+                "RapidFlux (UO Sprite)",
+                "RapidFlux Fast",
+                "For Elminster (Flux Gen)",
+                "Vanger Plants",
+                "Seamless Texture",
+                "Perfect Seamless Texture",
+                "DLSS Upscale",
+                "HD Batch Process (Folder)",
+                "WTF Bro Batch (Folder)",
+                "Flux3 Layout Prompt"
+            });
+            modeBox.SelectedIndex = 0;
+            modeBox.DropDownWidth = 300;
+            panelTooltip.SetToolTip(modeBox, "Which BuiltInImageVariants workflow to run for this generation");
+            contentPanel.Controls.Add(modeBox);
             y += 32;
 
             // ===== ControlNet Section =====
@@ -1915,13 +1963,24 @@ namespace MeesaMultisMaker.Controls
         }
 
         /// <summary>
-        /// Get available checkpoints from the Text2Image workflow
+        /// Get available checkpoints: custom model presets plus whatever the
+        /// server reports on RefreshCheckpoints. Klein is a virtual engine
+        /// entry (UNET/CLIP/VAE graph), the rest are CheckpointLoaderSimple
+        /// files referenced by the built-in workflows in this repo.
         /// </summary>
+        private static readonly string[] CustomModelPresets = new string[]
+        {
+            Text2ImageWorkflow.DEFAULT_CHECKPOINT,
+            "realisticVisionV60B1_v51HyperVAE.safetensors",
+            "v1-5-pruned-emaonly.ckpt",
+            "sd_xl_turbo_1.0_fp16.safetensors",
+            Flux2KleinWorkflow.KLEIN_DISPLAY_NAME
+        };
+
         private object[] GetCheckpointOptions()
         {
-            // Default checkpoints - will be populated when RefreshCheckpoints is called.
-            // Klein is always listed alongside SD checkpoints.
-            return new object[] { Text2ImageWorkflow.DEFAULT_CHECKPOINT, Flux2KleinWorkflow.KLEIN_DISPLAY_NAME };
+            // Default presets - server models are merged in on RefreshCheckpoints.
+            return CustomModelPresets.Cast<object>().ToArray();
         }
 
         /// <summary>
@@ -1985,9 +2044,13 @@ namespace MeesaMultisMaker.Controls
                 checkpointBox.Items.Add(cp);
             }
 
-            // Klein is a virtual engine entry, not a server checkpoint - always keep it listed.
-            if (checkpointBox.Items.IndexOf(Flux2KleinWorkflow.KLEIN_DISPLAY_NAME) < 0)
-                checkpointBox.Items.Add(Flux2KleinWorkflow.KLEIN_DISPLAY_NAME);
+            // Custom presets are not server checkpoints - always keep the
+            // missing ones listed.
+            foreach (var preset in CustomModelPresets)
+            {
+                if (checkpointBox.Items.IndexOf(preset) < 0)
+                    checkpointBox.Items.Add(preset);
+            }
 
             // Try to restore selection
             if (!string.IsNullOrEmpty(currentSelection))

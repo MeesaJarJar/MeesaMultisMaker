@@ -18,15 +18,18 @@ namespace MeesaMultisMaker.ComfyUI
         private readonly string _baseUrl;
         private readonly HttpClient _httpClient;
 
-        public ComfyUIClient(string baseUrl = "http://localhost:8188")
+        /// <summary>Base URL actually in use (after default resolution).</summary>
+        public string BaseUrl { get { return _baseUrl; } }
+
+        public ComfyUIClient(string baseUrl = null)
         {
-            // Every endpoint below is built as $"{_baseUrl}/...": a user
-            // pasting "http://host:8188/" (trailing slash) produced
+            // Null/empty resolves to the configured default
+            // (AppConfig.ComfyUIUrl, per-caller override wins). Every endpoint
+            // below is built as $"{_baseUrl}/...": a user pasting
+            // "http://host:8188/" (trailing slash) produced
             // "http://host:8188//prompt", which ComfyUI rejects -- while
             // "http://localhost:8188" (no slash) worked. Normalize once.
-            _baseUrl = string.IsNullOrWhiteSpace(baseUrl)
-                ? "http://localhost:8188"
-                : baseUrl.Trim().TrimEnd('/');
+            _baseUrl = AppConfig.ResolveComfyUrl(baseUrl);
             _httpClient = new HttpClient();
             _httpClient.Timeout = TimeSpan.FromMinutes(5);
         }
@@ -58,7 +61,7 @@ namespace MeesaMultisMaker.ComfyUI
                     System.Diagnostics.Debug.WriteLine($"Queue prompt failed: {response.StatusCode} - {error}");
 
                     // Check for common errors
-                    if (error.Contains("node_errors") || error.Contains("class_type"))
+                    if (error.Contains("node_errors") || error.IndexOf("class_type", StringComparison.OrdinalIgnoreCase) >= 0)
                     {
                         string modelHint = "Please ensure you have the 'dreamshaper_8.safetensors' model installed.";
                         if (error.IndexOf("flux-2-klein", StringComparison.OrdinalIgnoreCase) >= 0
@@ -69,8 +72,14 @@ namespace MeesaMultisMaker.ComfyUI
                                 "'flux-2-klein-4b-fp8.safetensors' (diffusion_models), " +
                                 "'qwen_3_4b.safetensors' (text_encoders), 'flux2-vae.safetensors' (vae).";
                         }
+                        string packHint = GuessMissingPackHint(error);
+                        string installHint = string.IsNullOrEmpty(packHint)
+                            ? "Open Settings > ComfyUI > Install missing nodes to fetch required packs."
+                            : "Missing node pack: " + packHint + ".\n" +
+                              "Press Install to fetch it (Settings > ComfyUI > Install missing nodes).";
                         throw new Exception($"ComfyUI workflow error - a required node may be missing.\n" +
-                            modelHint + "\n\n" +
+                            modelHint + "\n" +
+                            installHint + "\n\n" +
                             $"Server response: {error.Substring(0, Math.Min(500, error.Length))}");
                     }
 
@@ -137,6 +146,39 @@ namespace MeesaMultisMaker.ComfyUI
                 System.Diagnostics.Debug.WriteLine($"QueuePrompt exception: {ex}");
                 throw new Exception($"Error communicating with ComfyUI: {ex.Message}");
             }
+        }
+
+        /// <summary>
+        /// Guess which node pack provides a missing node class from a
+        /// /prompt error payload. Returns e.g. "ComfyUI-3D-Pack (TripoSplat,
+        /// Hy3D, UniRig)" or null when nothing matches. The text names the
+        /// pack so the Install button (Settings > ComfyUI > Install missing
+        /// nodes, Utils.ComfyNodeInstaller) can fetch it.
+        /// </summary>
+        public static string GuessMissingPackHint(string serverError)
+        {
+            if (string.IsNullOrEmpty(serverError)) return null;
+            string e = serverError;
+            bool has(string s) { return e.IndexOf(s, StringComparison.OrdinalIgnoreCase) >= 0; }
+            if (has("SAMLoader") || has("SamLoader") || has("SAM2") || has("GroundingDino"))
+                return "comfyui_segment_anything (SAM)";
+            if (has("Tripo") || has("Hunyuan3D") || has("Hy3D") || has("UniRig") || has("3D-Pack"))
+                return "ComfyUI-3D-Pack (TripoSplat, Hy3D, UniRig)";
+            if (has("Qwen3TTS") || has("Qwen3-TTS") || has("QwenTTS") || has("VoiceClone") || has("VoiceDesign"))
+                return "Qwen-TTS nodes (Qwen3-TTS)";
+            if (has("Ollama"))
+                return "comfyui-ollama (Ollama nodes)";
+            if (has("mtb") || has("Mtb") || has("Seamless") || has("MTB_"))
+                return "comfy_mtb (mtb seamless nodes)";
+            if (has("DLSS") || has("Dlss"))
+                return "DLSS nodes";
+            if (has("AutoSegment") || has("autosegment") || has("Auto_Segment"))
+                return "autosegment nodes";
+            if (has("LoraTrain") || has("LoRATrain") || has("Musubi") || has("musubi"))
+                return "LoRA trainer (musubi-tuner nodes)";
+            if (has("Flux2") || has("flux-2-klein") || has("EmptyFlux2"))
+                return "Flux 2 nodes (update ComfyUI + GGUF support)";
+            return null;
         }
 
         public async Task Interrupt()

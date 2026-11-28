@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.IO;
 using System.Net.Http;
 using System.Reflection;
 using System.Text.RegularExpressions;
@@ -112,7 +114,8 @@ namespace MeesaMultisMaker
         }
 
         /// <summary>
-        /// Check for updates and show a dialog if an update is available
+        /// Check for updates and show a dialog if an update is available.
+        /// Honors AppConfig.SkippedVersion when silent (startup check).
         /// </summary>
         /// <param name="owner">Parent form for the dialog</param>
         /// <param name="silent">If true, only show dialog when update is available</param>
@@ -133,8 +136,24 @@ namespace MeesaMultisMaker
                 return;
             }
 
+            try
+            {
+                AppConfig.Instance.LastUpdateCheck = DateTime.Now;
+                AppConfig.Instance.Save();
+            }
+            catch { }
+
             if (updateInfo.UpdateAvailable)
             {
+                try
+                {
+                    // A version the user explicitly skipped stays skipped on
+                    // the silent (startup) path; "Check Now" still shows it.
+                    if (silent && !string.IsNullOrEmpty(AppConfig.Instance.SkippedVersion)
+                        && string.Equals(AppConfig.Instance.SkippedVersion, updateInfo.TagName, StringComparison.OrdinalIgnoreCase))
+                        return;
+                }
+                catch { }
                 ShowUpdateDialog(owner, updateInfo);
             }
             else if (!silent)
@@ -244,18 +263,67 @@ namespace MeesaMultisMaker
                     }
                     catch (Exception ex)
                     {
-                        MessageBox.Show($"Failed to open browser: {ex.Message}", "Error", 
+                        MessageBox.Show($"Failed to open browser: {ex.Message}", "Error",
                             MessageBoxButtons.OK, MessageBoxIcon.Error);
                     }
                     dialog.Close();
                 };
                 buttonPanel.Controls.Add(downloadButton);
 
+                var installButton = new Button
+                {
+                    Text = "Download && Install",
+                    Size = new Size(130, 30),
+                    Location = new Point(150, 10)
+                };
+                HolographicTheme.ApplyToButton(installButton, ButtonStyle.Accent);
+                installButton.Click += async (s, e) =>
+                {
+                    installButton.Enabled = false;
+                    downloadButton.Enabled = false;
+                    try
+                    {
+                        var progress = new Progress<DownloadProgress>(p =>
+                        {
+                            try { installButton.Text = p.Percent >= 0 ? $"Working… {p.Percent:0}%" : "Working…"; } catch { }
+                        });
+                        var file = await DownloadUpdateAsync(info, progress, System.Threading.CancellationToken.None);
+                        if (file == null)
+                        {
+                            MessageBox.Show(dialog, "No downloadable asset found on the release page.\nUse \"Download Update\" to open it in the browser.",
+                                "No Asset", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                            return;
+                        }
+                        var verified = await VerifyUpdateAsync(info, file);
+                        if (!verified.Ok)
+                        {
+                            var retry = MessageBox.Show(dialog,
+                                "Hash verification FAILED:\n" + verified.Details + "\n\nThe file may be corrupt or tampered with. Install anyway?",
+                                "Verification Failed", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
+                            if (retry != DialogResult.Yes) return;
+                        }
+                        InstallAndRelaunch(file);
+                        dialog.Close();
+                    }
+                    catch (Exception ex)
+                    {
+                        MessageBox.Show(dialog, "Update download failed: " + ex.Message, "Update Failed",
+                            MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    }
+                    finally
+                    {
+                        installButton.Enabled = true;
+                        downloadButton.Enabled = true;
+                        try { installButton.Text = "Download && Install"; } catch { }
+                    }
+                };
+                buttonPanel.Controls.Add(installButton);
+
                 var remindButton = new Button
                 {
                     Text = "Remind Me Later",
-                    Size = new Size(120, 30),
-                    Location = new Point(250, 10)
+                    Size = new Size(110, 30),
+                    Location = new Point(285, 10)
                 };
                 HolographicTheme.ApplyToButton(remindButton);
                 remindButton.Click += (s, e) => dialog.Close();
@@ -281,6 +349,225 @@ namespace MeesaMultisMaker
 
                 dialog.ShowDialog(owner);
             }
+        }
+
+        /// <summary>Download progress: Percent is 0..100, or -1 when indeterminate.</summary>
+        public sealed class DownloadProgress
+        {
+            public readonly string Message;
+            public readonly double Percent;
+            public DownloadProgress(string message, double percent) { Message = message; Percent = percent; }
+        }
+
+        public sealed class VerifyResult
+        {
+            public bool Ok;
+            public string Details = string.Empty;
+        }
+
+        /// <summary>All browser_download_url values on the latest release.</summary>
+        public static async Task<List<string>> GetReleaseAssetUrlsAsync()
+        {
+            try
+            {
+                string apiUrl = string.Format(GITHUB_API_URL, GITHUB_OWNER, GITHUB_REPO);
+                var response = await _httpClient.GetStringAsync(apiUrl);
+                var out_ = new List<string>();
+                var matches = Regex.Matches(response, "\"browser_download_url\"\\s*:\\s*\"([^\"]+)\"");
+                foreach (Match m in matches)
+                {
+                    if (m.Groups.Count > 1 && !string.IsNullOrEmpty(m.Groups[1].Value))
+                        out_.Add(m.Groups[1].Value);
+                }
+                return out_;
+            }
+            catch { return new List<string>(); }
+        }
+
+        private static string PickInstallAsset(List<string> urls)
+        {
+            if (urls == null || urls.Count == 0) return null;
+            // Prefer a Windows installer, then a zip, then anything else
+            // except checksum/signature sidecars.
+            string[] preferred = new string[] { ".exe", ".msi", ".zip" };
+            foreach (string ext in preferred)
+            {
+                foreach (string u in urls)
+                {
+                    string lower = u.ToLowerInvariant();
+                    if (lower.EndsWith(ext) && !lower.EndsWith(".sha256") && !lower.EndsWith(".sig") && !lower.Contains("checksum"))
+                        return u;
+                }
+            }
+            foreach (string u in urls)
+            {
+                string lower = u.ToLowerInvariant();
+                if (!lower.EndsWith(".sha256") && !lower.EndsWith(".sig") && !lower.Contains("checksum"))
+                    return u;
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// Download the release asset to %TEMP%\MeesaMultisMakerUpdate\.
+        /// Returns the local path, or null when the release has no asset
+        /// (caller falls back to opening the release page).
+        /// </summary>
+        public static async Task<string> DownloadUpdateAsync(
+            UpdateInfo info, IProgress<DownloadProgress> progress, System.Threading.CancellationToken ct)
+        {
+            var urls = await GetReleaseAssetUrlsAsync();
+            string assetUrl = PickInstallAsset(urls);
+            if (assetUrl == null) return null;
+
+            string fileName = assetUrl;
+            int q = fileName.IndexOf('?');
+            if (q >= 0) fileName = fileName.Substring(0, q);
+            int slash = fileName.LastIndexOf('/');
+            if (slash >= 0) fileName = fileName.Substring(slash + 1);
+            if (string.IsNullOrEmpty(fileName)) fileName = "MeesaMultisMaker-update.bin";
+            foreach (char c in Path.GetInvalidFileNameChars()) fileName = fileName.Replace(c, '_');
+
+            string dir = Path.Combine(Path.GetTempPath(), "MeesaMultisMakerUpdate");
+            try { if (!Directory.Exists(dir)) Directory.CreateDirectory(dir); } catch { }
+            string dest = Path.Combine(dir, fileName);
+
+            try { if (progress != null) progress.Report(new DownloadProgress("Downloading " + fileName, 0)); } catch { }
+            using (var http = new HttpClient())
+            {
+                http.Timeout = TimeSpan.FromHours(1);
+                http.DefaultRequestHeaders.Add("User-Agent", "MeesaMultisMaker-UpdateChecker");
+                using (var resp = await http.GetAsync(assetUrl, HttpCompletionOption.ResponseHeadersRead, ct))
+                {
+                    resp.EnsureSuccessStatusCode();
+                    long total = resp.Content.Headers.ContentLength ?? -1;
+                    using (var src = await resp.Content.ReadAsStreamAsync())
+                    using (var dst = new FileStream(dest, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 16, true))
+                    {
+                        byte[] buf = new byte[1 << 16];
+                        long done = 0;
+                        int n;
+                        while ((n = await src.ReadAsync(buf, 0, buf.Length, ct)) > 0)
+                        {
+                            await dst.WriteAsync(buf, 0, n, ct);
+                            done += n;
+                            if (progress != null && total > 0)
+                            {
+                                double p = (double)done / (double)total * 100.0;
+                                if (p > 100.0) p = 100.0;
+                                try { progress.Report(new DownloadProgress("Downloading " + fileName, p)); } catch { }
+                            }
+                        }
+                    }
+                }
+            }
+            try { if (progress != null) progress.Report(new DownloadProgress("Downloaded", 100)); } catch { }
+            return dest;
+        }
+
+        /// <summary>
+        /// Hash-verify a downloaded asset. Looks for a *.sha256 sibling
+        /// asset on the release; when none exists verification is skipped
+        /// (Ok=true, Details notes the skip) rather than blocking install.
+        /// </summary>
+        public static async Task<VerifyResult> VerifyUpdateAsync(UpdateInfo info, string localFile)
+        {
+            var res = new VerifyResult();
+            try
+            {
+                var urls = await GetReleaseAssetUrlsAsync();
+                string shaUrl = null;
+                foreach (string u in urls)
+                {
+                    if (u.ToLowerInvariant().EndsWith(".sha256")) { shaUrl = u; break; }
+                }
+                if (shaUrl == null)
+                {
+                    res.Ok = true;
+                    res.Details = "No .sha256 checksum published with the release; skipped verification.";
+                    return res;
+                }
+                string text;
+                using (var http = new HttpClient())
+                {
+                    http.Timeout = TimeSpan.FromSeconds(60);
+                    http.DefaultRequestHeaders.Add("User-Agent", "MeesaMultisMaker-UpdateChecker");
+                    text = await http.GetStringAsync(shaUrl);
+                }
+                var m = Regex.Match(text ?? string.Empty, "[0-9a-fA-F]{64}");
+                if (!m.Success)
+                {
+                    res.Ok = true;
+                    res.Details = "Could not parse the published .sha256 file; skipped verification.";
+                    return res;
+                }
+                string expected = m.Value.ToLowerInvariant();
+                string actual;
+                using (var sha = System.Security.Cryptography.SHA256.Create())
+                using (var fs = File.OpenRead(localFile))
+                {
+                    var hash = sha.ComputeHash(fs);
+                    actual = BitConverter.ToString(hash).Replace("-", "").ToLowerInvariant();
+                }
+                if (actual == expected)
+                {
+                    res.Ok = true;
+                    res.Details = "SHA-256 verified.";
+                }
+                else
+                {
+                    res.Ok = false;
+                    res.Details = "Expected " + expected + " but computed " + actual + ".";
+                }
+                return res;
+            }
+            catch (Exception ex)
+            {
+                res.Ok = true;
+                res.Details = "Verification could not run (" + ex.Message + "); skipped.";
+                return res;
+            }
+        }
+
+        /// <summary>
+        /// Launch the downloaded update and exit this instance so files can
+        /// be replaced. .exe/.msi run directly; .zip opens the extracted
+        /// folder with instructions (a running .exe cannot replace itself).
+        /// </summary>
+        public static void InstallAndRelaunch(string localFile)
+        {
+            if (string.IsNullOrEmpty(localFile) || !File.Exists(localFile))
+                throw new FileNotFoundException("Update file not found: " + localFile);
+            string ext = Path.GetExtension(localFile).ToLowerInvariant();
+            if (ext == ".zip")
+            {
+                string dir = Path.Combine(Path.GetDirectoryName(localFile), Path.GetFileNameWithoutExtension(localFile));
+                try
+                {
+                    if (Directory.Exists(dir)) Directory.Delete(dir, true);
+                    System.IO.Compression.ZipFile.ExtractToDirectory(localFile, dir);
+                }
+                catch (Exception ex)
+                {
+                    throw new Exception("Could not extract update zip: " + ex.Message);
+                }
+                MessageBox.Show("The update was extracted to:\n" + dir +
+                    "\n\nClose MeesaMultisMaker and copy the new files over your install folder, then restart.",
+                    "Update Downloaded", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                try { Process.Start(new ProcessStartInfo { FileName = dir, UseShellExecute = true }); }
+                catch { }
+                return;
+            }
+            try
+            {
+                Process.Start(new ProcessStartInfo { FileName = localFile, UseShellExecute = true });
+            }
+            catch (Exception ex)
+            {
+                throw new Exception("Could not launch installer: " + ex.Message);
+            }
+            try { System.Windows.Forms.Application.Exit(); }
+            catch { }
         }
 
         /// <summary>

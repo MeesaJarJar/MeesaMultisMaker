@@ -1,10 +1,13 @@
 using MeesaMultisMaker.ComfyUI;
 using MeesaMultisMaker.ThreeD;
+using MeesaMultisMaker.Utils;
 using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
+using System.Net.Http;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -114,6 +117,11 @@ namespace MeesaMultisMaker
         private CheckBox transparentCheckBox;
         private CheckBox cropCheckBox;
         private ComboBox resolutionComboBox;
+        // Opt-in extra deliverable: injects JarJarSplatToMesh + a textured
+        // GLB saver into the queued graph (PLY stays the primary output).
+        private CheckBox exportGlbCheckBox;
+        private Button glbOptionsButton;
+    private ComboBox _workflowCombo;
         private Label viewInfoLabel;
         private Button exportCurrentButton;
         private Button exportAllButton;
@@ -280,6 +288,70 @@ namespace MeesaMultisMaker
             };
             left.Controls.Add(fluxStepsNumeric);
             y += 28;
+
+            // Built-in 3D workflow picker: every orphaned builder from
+            // BuiltIn3DCoreVariants / BuiltIn3DExtended (+ Lookhere) is one
+            // entry here. Generate 3D / Generate Init Image both build from
+            // the selected entry (BuildSelectedWorkflow); the export-size box
+            // below stays preview/export-only and never touches generation.
+            left.Controls.Add(MakeLabel("3D workflow:", 10, y, 320, 16));
+            y += 18;
+            _workflowCombo = new ComboBox
+            {
+                Location = new Point(10, y), Width = 320, Height = 21,
+                DropDownStyle = ComboBoxStyle.DropDownList
+            };
+            foreach (var e in WorkflowEntries.All)
+                _workflowCombo.Items.Add(e.Display);
+            _workflowCombo.SelectedIndex = 0;
+            left.Controls.Add(_workflowCombo);
+            try
+            {
+                var wfTip = new ToolTip { ShowAlways = true };
+                wfTip.SetToolTip(_workflowCombo,
+                    "Which built-in 3D workflow to queue.\n" +
+                    "Core + B-family + MultisMaker variants run image-to-3D with your prompt/seed/steps/init image.\n" +
+                    "Rig/UniRig/Pixal entries output rigged GLB/FBX, PartSplitter clusters parts,\n" +
+                    "Utility entries are previews/paint-overs (frozen paths where no init image applies).\n" +
+                    "No file pickers: everything reuses the staged init image, the loaded model, or frozen defaults.");
+            }
+            catch { }
+            y += 30;
+
+            // Generation option (not a view/export setting): sits with the
+            // workflow picker because it changes the queued graph.
+            exportGlbCheckBox = new CheckBox
+            {
+                Location = new Point(10, y), Width = 235, Height = 20,
+                Text = "Export GLB (textured mesh)", Checked = false
+            };
+            left.Controls.Add(exportGlbCheckBox);
+            // Mesh knobs live one click away: reconstruction mode (open-surface
+            // ball pivoting / VCG for things like cabinets with open doors),
+            // Poisson tuning, caps, rotations and bake toggles.
+            glbOptionsButton = new Button
+            {
+                Location = new Point(250, y - 1), Width = 70, Height = 23,
+                Text = "Options…"
+            };
+            glbOptionsButton.Click += GlbOptionsButton_Click;
+            left.Controls.Add(glbOptionsButton);
+            try
+            {
+                var glbTip = new ToolTip { ShowAlways = true };
+                glbTip.SetToolTip(exportGlbCheckBox,
+                    "Also produce a textured .glb mesh alongside the .ply.\n" +
+                    "The graph gets a JarJarSplatToMesh + texture bake after the splat stage,\n" +
+                    "so the run is slower and needs those nodes installed on the ComfyUI server.\n" +
+                    "Off = the plain PLY workflow, unchanged. The GLB is saved next to the PLY\n" +
+                    "and loaded into the viewport. Options… edits the mesh settings.");
+                glbTip.SetToolTip(glbOptionsButton,
+                    "Reconstruction mode and mesh knobs for the GLB export.\n" +
+                    "Poisson closes holes; Ball pivoting / VCG keep open surfaces such as\n" +
+                    "a cabinet with open doors. Settings persist even while Export GLB is off.");
+            }
+            catch { }
+            y += 26;
 
             left.Controls.Add(MakeLabel("Model facing offset:", 10, y, 150, 20));
             baseRotNumeric = new NumericUpDown
@@ -888,6 +960,7 @@ namespace MeesaMultisMaker
             _comfy = new ComfyUIClient(comfyUrlTextBox.Text.Trim());
             _cts = new CancellationTokenSource();
             generateButton.Enabled = false;
+            if (exportGlbCheckBox != null) exportGlbCheckBox.Enabled = false;
             cancelButton.Enabled = true;
             progressBar.Style = ProgressBarStyle.Marquee;
             progressBar.Visible = true;
@@ -1006,6 +1079,7 @@ namespace MeesaMultisMaker
             _cts = new CancellationTokenSource();
             generateButton.Enabled = false;
             if (genInitButton != null) genInitButton.Enabled = false;
+            if (exportGlbCheckBox != null) exportGlbCheckBox.Enabled = false;
             cancelButton.Enabled = true;
             progressBar.Style = ProgressBarStyle.Marquee;
             progressBar.Visible = true;
@@ -1019,23 +1093,351 @@ namespace MeesaMultisMaker
         /// 3D run opens with, saved as an image. The result is staged right
         /// back as the init image, so this is the approve-the-2D step.
         /// </summary>
+
+        #region 3D workflow picker (orphaned builders dispatch)
+
+        /// <summary>
+        /// One dropdown row: which built-in builder to call and what file
+        /// kinds to expect back from the server history.
+        /// </summary>
+        private sealed class WorkflowEntry
+        {
+            public readonly string Key;
+            public readonly string Display;
+            /// <summary>History scan order: first extension with hits wins.</summary>
+            public readonly string[] OutputExts;
+            /// <summary>Honors the fluxOnly/skipFlux flags (core image-to-3D graphs).</summary>
+            public readonly bool IsCore;
+            /// <summary>False for graphs with no LoadImage (folder/ply-input utilities).</summary>
+            public readonly bool UsesInit;
+            public WorkflowEntry(string key, string display, string[] outputExts, bool isCore, bool usesInit)
+            {
+                Key = key; Display = display; OutputExts = outputExts;
+                IsCore = isCore; UsesInit = usesInit;
+            }
+        }
+
+        /// <summary>Result of building the selected workflow (per-variant
+        /// equivalent of MultisMaker1Workflow.BuildResult).</summary>
+        private sealed class SelectedBuild
+        {
+            public string PromptJson;
+            public long Seed;
+            public string FormatNote;
+            public WorkflowEntry Entry;
+        }
+
+        private static class WorkflowEntries
+        {
+            private static readonly string[] Ply = new string[] { ".ply" };
+            private static readonly string[] PlyGlb = new string[] { ".ply", ".glb" };
+            private static readonly string[] GlbPly = new string[] { ".glb", ".ply" };
+            private static readonly string[] Glb = new string[] { ".glb" };
+            private static readonly string[] FbxGlb = new string[] { ".fbx", ".glb" };
+            private static readonly string[] Rigged = new string[] { ".fbx", ".glb", ".mp4" };
+            private static readonly string[] Video = new string[] { ".mp4", ".png", ".jpg", ".jpeg", ".webp" };
+            private static readonly string[] PreviewImg = new string[] { ".png", ".jpg", ".jpeg", ".webp" };
+
+            public static readonly WorkflowEntry[] All = new WorkflowEntry[]
+            {
+                new WorkflowEntry("mm1", "MultisMaker core - MultisMaker1 (default)", Ply, true, true),
+                new WorkflowEntry("b1", "B-family - B1", Ply, true, true),
+                new WorkflowEntry("b2", "B-family - B2", Ply, true, true),
+                new WorkflowEntry("b3", "B-family - B3", Ply, true, true),
+                new WorkflowEntry("b4", "B-family - B4", Ply, true, true),
+                new WorkflowEntry("b5", "B-family - B5", Ply, true, true),
+                new WorkflowEntry("b6", "B-family - B6", Ply, true, true),
+                new WorkflowEntry("b7", "B-family - B7", Ply, true, true),
+                new WorkflowEntry("mm3", "MultisMaker variants - MultisMaker3", Ply, true, true),
+                new WorkflowEntry("mm4", "MultisMaker variants - MultisMaker4", Ply, true, true),
+                new WorkflowEntry("mm5", "MultisMaker variants - MultisMaker5", Ply, true, true),
+                new WorkflowEntry("mm12", "MultisMaker variants - MultisMaker12", Ply, true, true),
+                new WorkflowEntry("mm13", "MultisMaker variants - MultisMaker13", Ply, true, true),
+                new WorkflowEntry("mm15", "MultisMaker variants - MultisMaker15", Ply, true, true),
+                new WorkflowEntry("mm16", "MultisMaker variants - MultisMaker16", Ply, true, true),
+                new WorkflowEntry("mm17", "MultisMaker variants - MultisMaker17", Ply, true, true),
+                new WorkflowEntry("best", "MultisMaker variants - Best3DEver", PlyGlb, true, true),
+                new WorkflowEntry("best2", "MultisMaker variants - Best3DEver Try2", PlyGlb, true, true),
+                new WorkflowEntry("objgen", "MultisMaker variants - ObjectGenerator", Ply, true, true),
+                new WorkflowEntry("triposr", "MultisMaker variants - TripoSR Moshu (GLB saver)", GlbPly, true, true),
+                new WorkflowEntry("glbout", "MultisMaker variants - GlbOutput", GlbPly, true, true),
+                new WorkflowEntry("odin", "MultisMaker variants - Odin", PlyGlb, true, true),
+                new WorkflowEntry("vrak", "MultisMaker variants - VrakBiped", PlyGlb, true, true),
+                new WorkflowEntry("helpv5", "MultisMaker variants - HelpHere V5", PlyGlb, true, true),
+                new WorkflowEntry("helpv6", "MultisMaker variants - HelpHere V6", PlyGlb, true, true),
+                new WorkflowEntry("fixhy", "Hy3D/Hunyuan - FixThis Hy3D (paint-over)", GlbPly, false, true),
+                new WorkflowEntry("hunsplit", "Hy3D/Hunyuan - Hunyuan Split (paint-over)", GlbPly, false, true),
+                new WorkflowEntry("hunrepaint", "Hy3D/Hunyuan - Hunyuan Repaint GLB (mesh+image)", Glb, false, true),
+                new WorkflowEntry("splatunirig", "Rig/UniRig/Pixal - TripoSplat UniRig", Rigged, false, true),
+                new WorkflowEntry("rig", "Rig/UniRig/Pixal - JarJar HumanRig", Glb, false, true),
+                new WorkflowEntry("rig22", "Rig/UniRig/Pixal - JarJar HumanRig 22", Glb, false, true),
+                new WorkflowEntry("rig22fast", "Rig/UniRig/Pixal - JarJar HumanRig 22 Faster", Glb, false, true),
+                new WorkflowEntry("rigv5", "Rig/UniRig/Pixal - JarJar HumanRig V5", Glb, false, true),
+                new WorkflowEntry("pipe2rig", "Rig/UniRig/Pixal - Pipeline Image-to-Rigged", Glb, false, true),
+                new WorkflowEntry("unirig", "Rig/UniRig/Pixal - UniRig Humanoid (mesh input, frozen paths)", FbxGlb, false, false),
+                new WorkflowEntry("spacepixal", "Rig/UniRig/Pixal - SpacePixal", Glb, false, true),
+                new WorkflowEntry("pixal", "Rig/UniRig/Pixal - Pixal3D Example", Glb, false, true),
+                new WorkflowEntry("parts", "PartSplitter - PartSplitter (folder input, frozen path)", PreviewImg, false, false),
+                new WorkflowEntry("watertight", "PartSplitter - Watertight (folder input, frozen path)", PreviewImg, false, false),
+                new WorkflowEntry("armor", "Utility - ArmorGen", PlyGlb, false, true),
+                new WorkflowEntry("proof1", "Utility - ProofConcept1", PlyGlb, false, true),
+                new WorkflowEntry("prooffast", "Utility - ProofConcept Fast", PlyGlb, false, true),
+                new WorkflowEntry("splatvideo", "Utility - TripoSplat Video", Video, false, true),
+                new WorkflowEntry("fix1prev", "Utility - FixThis1 Preview (loaded model, frozen path fallback)", PreviewImg, false, false),
+                new WorkflowEntry("fix1frame", "Utility - FixThis1 Framed Preview (loaded model, frozen path fallback)", PreviewImg, false, false),
+                new WorkflowEntry("faggh", "Utility - Faggh (GLB paint-over)", GlbPly, false, true),
+                new WorkflowEntry("jobretex", "Utility - Job Retexture (GLB paint-over)", Glb, false, true),
+                new WorkflowEntry("lookhere", "Utility - Lookhere TripoSplat (Klein edit + TripoSplat)", PlyGlb, false, true),
+            };
+        }
+
+        private WorkflowEntry SelectedEntry()
+        {
+            try
+            {
+                if (_workflowCombo != null && _workflowCombo.SelectedIndex >= 0
+                    && _workflowCombo.SelectedIndex < WorkflowEntries.All.Length)
+                    return WorkflowEntries.All[_workflowCombo.SelectedIndex];
+            }
+            catch { }
+            return WorkflowEntries.All[0];
+        }
+
+        private static bool IsImageExt(string ext)
+        {
+            return ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".bmp";
+        }
+
+        private static bool IsVideoExt(string ext)
+        {
+            return ext == ".mp4" || ext == ".avi" || ext == ".mov" || ext == ".webm" || ext == ".mkv";
+        }
+
+        /// <summary>
+        /// Export GLB mesh knobs. The dialog loads AppConfig.GlbExport and
+        /// persists on OK, so edits survive while the checkbox is off.
+        /// </summary>
+        private void GlbOptionsButton_Click(object sender, EventArgs e)
+        {
+            try
+            {
+                using (var dlg = new GlbExportOptionsDialog())
+                {
+                    if (dlg.ShowDialog(this) == DialogResult.OK && dlg.Settings != null)
+                        Log("GLB export options saved: " + dlg.Settings.Reconstruction +
+                            ", depth=" + dlg.Settings.PoissonDepth +
+                            ", max_points=" + dlg.Settings.MaxPoints + ".");
+                }
+            }
+            catch (Exception ex) { Log("GLB options failed: " + ex.Message); }
+        }
+
+        /// <summary>
+        /// Snapshot of the persisted GLB settings for one queued run: edits in
+        /// the Options dialog only affect later builds, never the graph being
+        /// assembled. Never null.
+        /// </summary>
+        private static GlbExportSettings CloneGlbSettings()
+        {
+            try
+            {
+                GlbExportSettings s = AppConfig.Instance.GlbExport;
+                if (s != null) return s.Clone().Validate();
+            }
+            catch { }
+            return new GlbExportSettings();
+        }
+
+        /// <summary>
+        /// Build the selected workflow: the per-variant equivalent of
+        /// MultisMaker1Workflow.BuildBuiltIn. Core variants take the same
+        /// prompt/seed/steps/numGaussians(image)/fluxSteps/flags shape;
+        /// Extended builders take the mapped subset they declare (all
+        /// optional, so unmapped slots keep frozen defaults - no file
+        /// pickers: init image, loaded model, or frozen paths only).
+        /// </summary>
+        /// <param name="exportGlb">Also inject a textured GLB stage
+        /// (JarJarSplatToMesh + texture bake) after the splat file node.</param>
+        /// <param name="glbFileName">Server-side GLB base name, no extension
+        /// (see GlbExportPatch.ExpectedFileName). Ignored when null.</param>
+        /// <param name="glbSettings">Mesh knobs for the GLB stage (from
+        /// AppConfig.GlbExport, cloned). Null = GlbExportSettings defaults.</param>
+        private SelectedBuild BuildSelectedWorkflow(string prompt, long seed, string initServer,
+            int steps, int fluxSteps, bool fluxOnly, bool skipFlux,
+            bool exportGlb = false, string glbFileName = null,
+            GlbExportSettings glbSettings = null)
+        {
+            WorkflowEntry entry = SelectedEntry();
+            if (seed < 0)
+            {
+                var rnd = new Random();
+                seed = ((long)(uint)rnd.Next() << 32) | (long)(uint)rnd.Next();
+                if (seed < 0) seed = -seed;
+            }
+            if (steps < 1) steps = 20;
+            if (fluxSteps < 1) fluxSteps = 4;
+            string img = initServer ?? string.Empty;
+            string json = null;
+            string note = entry.Key;
+            switch (entry.Key)
+            {
+                case "mm1":
+                    return BuildMm1(prompt, seed, img, steps, fluxSteps, fluxOnly, skipFlux,
+                        exportGlb, glbFileName, entry, glbSettings);
+                case "b1": json = B1Workflow.CreateWorkflow(prompt, seed, steps, inputImageFilename: img, fluxSteps: fluxSteps, fluxOnly: fluxOnly, skipFlux: skipFlux); break;
+                case "b2": json = B2Workflow.CreateWorkflow(prompt, seed, steps, inputImageFilename: img, fluxSteps: fluxSteps, fluxOnly: fluxOnly, skipFlux: skipFlux); break;
+                case "b3": json = B3Workflow.CreateWorkflow(prompt, seed, steps, inputImageFilename: img, fluxSteps: fluxSteps, fluxOnly: fluxOnly, skipFlux: skipFlux); break;
+                case "b4": json = B4Workflow.CreateWorkflow(prompt, seed, steps, inputImageFilename: img, fluxSteps: fluxSteps, fluxOnly: fluxOnly, skipFlux: skipFlux); break;
+                case "b5": json = B5Workflow.CreateWorkflow(prompt, seed, steps, inputImageFilename: img, fluxSteps: fluxSteps, fluxOnly: fluxOnly, skipFlux: skipFlux); break;
+                case "b6": json = B6Workflow.CreateWorkflow(prompt, seed, steps, inputImageFilename: img, fluxSteps: fluxSteps, fluxOnly: fluxOnly, skipFlux: skipFlux); break;
+                case "b7": json = B7Workflow.CreateWorkflow(prompt, seed, steps, inputImageFilename: img, fluxSteps: fluxSteps, fluxOnly: fluxOnly, skipFlux: skipFlux); break;
+                case "mm3": json = MultisMaker3Workflow.CreateWorkflow(prompt, seed, steps, inputImageFilename: img, fluxSteps: fluxSteps, fluxOnly: fluxOnly, skipFlux: skipFlux); break;
+                case "mm4": json = MultisMaker4Workflow.CreateWorkflow(prompt, seed, steps, inputImageFilename: img, fluxSteps: fluxSteps, fluxOnly: fluxOnly, skipFlux: skipFlux); break;
+                case "mm5": json = MultisMaker5Workflow.CreateWorkflow(prompt, seed, steps, inputImageFilename: img, fluxSteps: fluxSteps, fluxOnly: fluxOnly, skipFlux: skipFlux); break;
+                case "mm12": json = MultisMaker12Workflow.CreateWorkflow(prompt, seed, steps, inputImageFilename: img, fluxSteps: fluxSteps, fluxOnly: fluxOnly, skipFlux: skipFlux); break;
+                case "mm13": json = MultisMaker13Workflow.CreateWorkflow(prompt, seed, steps, inputImageFilename: img, fluxSteps: fluxSteps, fluxOnly: fluxOnly, skipFlux: skipFlux); break;
+                case "mm15": json = MultisMaker15Workflow.CreateWorkflow(prompt, seed, steps, inputImageFilename: img, fluxSteps: fluxSteps, fluxOnly: fluxOnly, skipFlux: skipFlux); break;
+                case "mm16": json = MultisMaker16Workflow.CreateWorkflow(prompt, seed, steps, inputImageFilename: img, fluxSteps: fluxSteps, fluxOnly: fluxOnly, skipFlux: skipFlux); break;
+                case "mm17": json = MultisMaker17Workflow.CreateWorkflow(prompt, seed, steps, inputImageFilename: img, fluxSteps: fluxSteps, fluxOnly: fluxOnly, skipFlux: skipFlux); break;
+                case "best": json = Best3DEverWorkflow.CreateWorkflow(prompt, seed, steps, inputImageFilename: img, fluxSteps: fluxSteps, fluxOnly: fluxOnly, skipFlux: skipFlux); break;
+                case "best2": json = Best3DEverTry2Workflow.CreateWorkflow(prompt, seed, steps, inputImageFilename: img, fluxSteps: fluxSteps, fluxOnly: fluxOnly, skipFlux: skipFlux); break;
+                case "objgen": json = ObjectGeneratorWorkflow.CreateWorkflow(prompt, seed, steps, inputImageFilename: img, fluxSteps: fluxSteps, fluxOnly: fluxOnly, skipFlux: skipFlux); break;
+                case "triposr": json = TripoSRMoshuWorkflow.CreateWorkflow(prompt, seed, steps, inputImageFilename: img, fluxSteps: fluxSteps, fluxOnly: fluxOnly, skipFlux: skipFlux); break;
+                case "glbout": json = GlbOutputWorkflow.CreateWorkflow(prompt, seed, steps, inputImageFilename: img, fluxSteps: fluxSteps, fluxOnly: fluxOnly, skipFlux: skipFlux); break;
+                case "odin": json = OdinWorkflow.CreateWorkflow(prompt, seed, steps, inputImageFilename: img, fluxSteps: fluxSteps, fluxOnly: fluxOnly, skipFlux: skipFlux); break;
+                case "vrak": json = VrakBipedWorkflow.CreateWorkflow(prompt, seed, steps, inputImageFilename: img, fluxSteps: fluxSteps, fluxOnly: fluxOnly, skipFlux: skipFlux); break;
+                case "helpv5": json = HelpHereV5Workflow.CreateWorkflow(prompt, seed, steps, inputImageFilename: img, fluxSteps: fluxSteps, fluxOnly: fluxOnly, skipFlux: skipFlux); break;
+                case "helpv6": json = HelpHereV6Workflow.CreateWorkflow(prompt, seed, steps, inputImageFilename: img, fluxSteps: fluxSteps, fluxOnly: fluxOnly, skipFlux: skipFlux); break;
+                case "armor": json = ArmorGenWorkflow.CreateWorkflow(seed: seed, steps: steps, fluxSteps: fluxSteps, inputImage: img, prompt: prompt); break;
+                case "fixhy": json = FixThisHy3DWorkflow.CreateWorkflow(seed: seed, splatSeed: seed, steps: steps, inputImage: img, repaintImage: img); break;
+                case "hunsplit": json = HunyuanSpliktWorkflow.CreateWorkflow(seed: seed, splatSeed: seed, steps: steps, inputImage: img, repaintImage: img); break;
+                case "hunrepaint": json = HunyuanRepaintGlbWorkflow.CreateWorkflow(seed: seed, steps: steps, inputImage: img); break;
+                case "parts": json = PartSplitterWorkflow.CreateWorkflow(seed: seed); break;
+                case "watertight": json = WatertightWorkflow.CreateWorkflow(seed: seed); break;
+                case "fix1prev": json = FixThis1PreviewWorkflow.CreateWorkflow(inputPly: LoadedPlyForServer()); break;
+                case "fix1frame": json = FixThis1FramedPreviewWorkflow.CreateWorkflow(inputPly: LoadedPlyForServer()); break;
+                case "proof1": json = ProofConcept1Workflow.CreateWorkflow(seed: seed, steps: steps, inputImage: img); break;
+                case "prooffast": json = ProofConceptFastWorkflow.CreateWorkflow(seed: seed, steps: steps, inputImage: img); break;
+                case "splatvideo": json = TripoSplatVideoWorkflow.CreateWorkflow(seed: seed, steps: steps, inputImage: img); break;
+                case "splatunirig": json = TripoSplatUniRigWorkflow.CreateWorkflow(seed: seed, steps: steps, inputImage: img); break;
+                case "pixal": json = Pixal3DExampleWorkflow.CreateWorkflow(seed: seed, steps: steps, inputImage: img); break;
+                case "faggh": json = FagghWorkflow.CreateWorkflow(seed: seed, steps: steps, inputImage: img, retextureImage: img); break;
+                case "rig": json = JarJarHumanRigWorkflow.CreateWorkflow(seed: seed, steps: steps, fluxSteps: fluxSteps, inputImage: img, prompt: prompt); break;
+                case "rig22": json = JarJarHumanRig22Workflow.CreateWorkflow(seed: seed, steps: steps, inputImage: img); break;
+                case "rig22fast": json = JarJarHumanRig22FasterWorkflow.CreateWorkflow(seed: seed, steps: steps, fluxSteps: fluxSteps, inputImage: img, prompt: prompt); break;
+                case "rigv5": json = JarJarHumanRigV5Workflow.CreateWorkflow(seed: seed, steps: steps, inputImage: img, prompt: prompt); break;
+                case "pipe2rig": json = PipelineImageToRiggedWorkflow.CreateWorkflow(seed: seed, steps: steps, fluxSteps: fluxSteps, inputImage: img, prompt: prompt); break;
+                case "unirig": json = UniRigHumanoidWorkflow.CreateWorkflow(); break;
+                case "spacepixal": json = SpacePixalWorkflow.CreateWorkflow(seed: seed, steps: steps, inputImage: img); break;
+                case "jobretex": json = JobRetextureWorkflow.CreateWorkflow(inputImage: img); break;
+                case "lookhere": json = LookhereTripoSplatWorkflow.CreateWorkflow(prompt, img, seed, steps); break;
+                default:
+                    return BuildMm1(prompt, seed, img, steps, fluxSteps, fluxOnly, skipFlux,
+                        exportGlb, glbFileName, entry, glbSettings);
+            }
+            // Non-mm1 variant graphs: inject the GLB node pair when asked
+            // (no-op for graphs without SplatToFile3D). Flux-only runs have
+            // no splat stage, so the option never touches them. The live
+            // JarJarSplatToMesh understands all settings widgets, so the
+            // poisson gate is open here (older-install callers still get the
+            // default omission via the plain Append overload).
+            if (json != null && exportGlb && !fluxOnly && !string.IsNullOrEmpty(glbFileName))
+                json = GlbExportPatch.Append(json, glbFileName, glbSettings,
+                    includePoissonMaxFaces: true);
+            if (entry.IsCore)
+                note = entry.Key + (fluxOnly ? " flux-only" : skipFlux ? " no-flux (init feeds Tripo directly)" : " full (flux+tripo)");
+            else if (fluxOnly || skipFlux)
+                note = entry.Key + " (ignores 2D-only/no-flux flags: its frozen graph runs as-is)";
+            else
+                note = entry.Key + " (frozen graph)";
+            return new SelectedBuild { PromptJson = json, Seed = seed, FormatNote = note, Entry = entry };
+        }
+
+        /// <summary>
+        /// mm1 (and unknown-key fallback) builder. Without a GLB request this
+        /// is exactly the old MultisMaker1Workflow.BuildBuiltIn call, so the
+        /// plain PLY flow is untouched. With one, the graph is built through
+        /// BuiltIn3DWorkflow.CreateWorkflow directly because BuildBuiltIn does
+        /// not surface the export parameters (same seed/steps/gaussian
+        /// defaults, so the resulting graph is otherwise identical).
+        /// </summary>
+        private SelectedBuild BuildMm1(string prompt, long seed, string img, int steps,
+            int fluxSteps, bool fluxOnly, bool skipFlux, bool exportGlb, string glbFileName,
+            WorkflowEntry entry, GlbExportSettings glbSettings = null)
+        {
+            bool wantGlb = exportGlb && !fluxOnly && !string.IsNullOrEmpty(glbFileName);
+            if (!wantGlb)
+            {
+                var b = MultisMaker1Workflow.BuildBuiltIn(prompt, seed, img, steps, fluxSteps, fluxOnly, skipFlux);
+                return new SelectedBuild { PromptJson = b.PromptJson, Seed = b.Seed, FormatNote = b.FormatNote, Entry = entry };
+            }
+            string json = BuiltIn3DWorkflow.CreateWorkflow(
+                prompt, seed, steps, BuiltIn3DWorkflow.DEFAULT_NUM_GAUSSIANS, img,
+                fluxSteps, fluxOnly, skipFlux,
+                exportGlb: true, glbFileName: glbFileName,
+                includePoissonMaxFaces: true, glbSettings: glbSettings);
+            string note = fluxOnly ? "built-in flux-only"
+                : skipFlux ? "built-in no-flux (init feeds Tripo directly)"
+                : "built-in full (flux+tripo)";
+            return new SelectedBuild
+            {
+                PromptJson = json,
+                Seed = seed,
+                FormatNote = note + " + GLB export",
+                Entry = entry
+            };
+        }
+
+        /// <summary>
+        /// Server-side source for the PLY-preview utilities: the loaded model
+        /// when one is open (a local ComfyUI reads the same disk), else the
+        /// builder's frozen default path. No file picker involved.
+        /// </summary>
+        private string LoadedPlyForServer()
+        {
+            try
+            {
+                if (!string.IsNullOrEmpty(_plyPath) && File.Exists(_plyPath))
+                    return _plyPath;
+            }
+            catch { }
+            return null;
+        }
+
+        #endregion
         private async Task RunFluxOnly(string prompt, long seed, string initLocal, int fluxSteps, CancellationToken token)
         {
             try
             {
-                string initServer = await UploadInitAsync(initLocal, token);
+                WorkflowEntry fluxEntry = SelectedEntry();
+                string initServer = string.Empty;
+                if (fluxEntry.UsesInit)
+                    initServer = await UploadInitAsync(initLocal, token);
+                else
+                    Log("Workflow '" + fluxEntry.Key + "' takes no init image (frozen inputs).");
 
-                SetStatus("Building flux-only workflow...", HolographicTheme.BlueAccent);
-                MultisMaker1Workflow.BuildResult built;
-                built = MultisMaker1Workflow.BuildBuiltIn(prompt, seed, initServer, 20, fluxSteps, true);
-                Log("Flux-only graph (" + built.FormatNote + "), seed=" + built.Seed + ".");
+                SetStatus("Building workflow (" + fluxEntry.Key + ")...", HolographicTheme.BlueAccent);
+                // The 2D-only graph has no SplatToFile3D, so the builder
+                // ignores this GLB request (fluxOnly guard inside). Read the
+                // checkbox here for symmetry with RunPipeline.
+                bool exportGlb = exportGlbCheckBox != null && exportGlbCheckBox.Checked;
+                string glbName = exportGlb ? "mm_glb_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") : null;
+                SelectedBuild built = BuildSelectedWorkflow(prompt, seed, initServer, 20, fluxSteps, true, false,
+                    exportGlb, glbName, CloneGlbSettings());
+                Log("Graph (" + built.FormatNote + "), seed=" + built.Seed + ".");
 
                 SetStatus("Queueing on ComfyUI...", HolographicTheme.BlueAccent);
                 string promptId = await _comfy.QueuePrompt(built.PromptJson, Guid.NewGuid().ToString());
                 if (string.IsNullOrEmpty(promptId)) throw new Exception("Server did not return a prompt_id.");
-                Log("Queued 2D, prompt_id=" + promptId + ". (Same image the 3D run would start from.)");
+                Log("Queued, prompt_id=" + promptId + ".");
 
                 string[] imgExts = new string[] { ".png", ".jpg", ".jpeg", ".webp" };
+                // Core graphs emit images here; rig/video/utility graphs emit
+                // their own kinds first, images as fallback.
+                var scanList = new List<string>(built.Entry.OutputExts);
+                foreach (string e in imgExts)
+                    if (!scanList.Contains(e)) scanList.Add(e);
+                string[] scanExts = scanList.ToArray();
                 ComfyUIClient.OutputImage found = null;
                 var start = DateTime.Now;
                 int unseenStreak = 0;
@@ -1045,7 +1447,7 @@ namespace MeesaMultisMaker
                     string hist = await _comfy.GetHistoryJson(promptId);
                     bool hasEntry = hist.Contains(promptId);
 
-                    var files = ComfyUIClient.ScanHistoryForFiles(hist, imgExts);
+                    var files = ComfyUIClient.ScanHistoryForFiles(hist, scanExts);
                     if (files.Count > 0) { found = files[0]; break; }
 
                     if (hasEntry && (hist.Contains("\"completed\":false") || hist.Contains("\"completed\": false")))
@@ -1071,9 +1473,29 @@ namespace MeesaMultisMaker
                 token.ThrowIfCancellationRequested();
                 if (found == null) { SetStatus("Cancelled.", Color.Orange); return; }
 
-                SetStatus("Downloading 2D image...", HolographicTheme.BlueAccent);
+                SetStatus("Downloading result...", HolographicTheme.BlueAccent);
                 byte[] bytes = await _comfy.DownloadFile(found);
-                if (bytes == null || bytes.Length == 0) throw new Exception("Downloaded image is empty.");
+                if (bytes == null || bytes.Length == 0) throw new Exception("Downloaded file is empty.");
+                string foundExt = string.Empty;
+                try { foundExt = Path.GetExtension(found.Filename); }
+                catch { }
+                if (foundExt == null) foundExt = string.Empty;
+                foundExt = foundExt.ToLowerInvariant();
+                if (!IsImageExt(foundExt))
+                {
+                    // Non-2D graph (rig/video/preview): keep the file, but it
+                    // is not a 2D init image, so nothing stages or chains.
+                    string auxDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "MeesaMultisMaker", "3D");
+                    Directory.CreateDirectory(auxDir);
+                    if (foundExt.Length == 0) foundExt = ".bin";
+                    string auxPath = Path.Combine(auxDir, string.Format("mm_aux_{0:yyyyMMdd_HHmmss}{1}", DateTime.Now, foundExt));
+                    File.WriteAllBytes(auxPath, bytes);
+                    Log("Run produced " + found.Filename + " (not an image): saved to " + auxPath + ". Not staged as init.");
+                    _chain3D = false;
+                    _chainNeedsLoop = false;
+                    SetStatus("Done.", Color.Green);
+                    return;
+                }
                 string path = Path.Combine(Path.GetTempPath(), "mm_flux_init.png");
                 File.WriteAllBytes(path, bytes);
                 double mean;
@@ -1121,6 +1543,7 @@ namespace MeesaMultisMaker
                 {
                     generateButton.Enabled = true;
                     if (genInitButton != null) genInitButton.Enabled = true;
+                    if (exportGlbCheckBox != null) exportGlbCheckBox.Enabled = true;
                     cancelButton.Enabled = false;
                     progressBar.Style = ProgressBarStyle.Blocks;
                     progressBar.Visible = false;
@@ -1137,23 +1560,66 @@ namespace MeesaMultisMaker
             bool cancelled = false;
             try
             {
-                // Belt and suspenders (the button normally routes empty init
-                // via the 2D half first): never queue a 3D the server is
-                // guaranteed to fail with "mask is empty".
-                if (string.IsNullOrEmpty(initLocal) || !File.Exists(initLocal))
-                    throw new Exception("No init image staged. Generate a 2D image first — Generate 3D needs one to start from.");
-                double initMean;
-                if (IsBlankImage(initLocal, out initMean))
-                    throw new Exception("Init image '" + Path.GetFileName(initLocal) + "' is blank (mean brightness " +
-                        initMean.ToString("0.0") + "). Tripo needs foreground pixels — generate or pick a real 2D first.");
-                string initServer = await UploadInitAsync(initLocal, token);
+                WorkflowEntry entry = SelectedEntry();
+                string initServer = string.Empty;
+                if (entry.UsesInit)
+                {
+                    // Belt and suspenders (the button normally routes empty init
+                    // via the 2D half first): never queue a 3D the server is
+                    // guaranteed to fail with "mask is empty".
+                    if (string.IsNullOrEmpty(initLocal) || !File.Exists(initLocal))
+                        throw new Exception("No init image staged. Generate a 2D image first — Generate 3D needs one to start from.");
+                    double initMean;
+                    if (IsBlankImage(initLocal, out initMean))
+                        throw new Exception("Init image '" + Path.GetFileName(initLocal) + "' is blank (mean brightness " +
+                            initMean.ToString("0.0") + "). Tripo needs foreground pixels — generate or pick a real 2D first.");
+                    initServer = await UploadInitAsync(initLocal, token);
+                }
+                else
+                {
+                    Log("Workflow '" + entry.Key + "' takes no init image (frozen inputs).");
+                }
 
-                SetStatus("Building workflow...", HolographicTheme.BlueAccent);
-                MultisMaker1Workflow.BuildResult built;
-                // No-flux 3D: the staged init image feeds Tripo directly.
-                // The 2D stage lives on "Generate Init Image" now.
-                built = MultisMaker1Workflow.BuildBuiltIn(prompt, seed, initServer, steps, fluxSteps, false, true);
-                Log("KSampler steps=" + steps + " (Flux stage skipped; init feeds Tripo directly).");
+                SetStatus("Building workflow (" + entry.Key + ")...", HolographicTheme.BlueAccent);
+                // No-flux 3D for core graphs: the staged init image feeds Tripo
+                // directly. The 2D stage lives on "Generate Init Image" now.
+                // Extended graphs ignore the no-flux flag (frozen graph as-is).
+                bool exportGlb = exportGlbCheckBox != null && exportGlbCheckBox.Checked;
+                string glbName = exportGlb ? "mm_glb_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") : null;
+                // Resolve where the SERVER writes the GLB once per run:
+                // "./output" is relative to the ComfyUI process CWD, which
+                // /view does not serve, so the node gets the absolute output
+                // folder and the GLB is fetched back as subfolder "3d".
+                GlbExportSettings glbSettings = exportGlb ? CloneGlbSettings() : null;
+                string glbSubfolder = string.Empty;
+                if (exportGlb)
+                {
+                    string glbOutputDir = await ResolveServerOutputDirAsync(token);
+                    if (!string.IsNullOrEmpty(glbOutputDir))
+                    {
+                        glbSettings.OutputFolder = glbOutputDir + "/3d";
+                        glbSubfolder = "3d";
+                        Log("GLB export: server folder " + glbSettings.OutputFolder +
+                            " (/view subfolder '3d').");
+                    }
+                    else
+                    {
+                        // Keep the legacy relative path AND the legacy /view
+                        // lookup so an unresolved server behaves as before.
+                        glbSettings.OutputFolder = "";
+                    }
+                    if (glbSettings.BallPointsClamped)
+                        Log("GLB export: ball pivoting clamped max_points to 120000 so the server stays responsive.");
+                }
+                SelectedBuild built = BuildSelectedWorkflow(prompt, seed, initServer, steps, fluxSteps, false, true,
+                    exportGlb, glbName, glbSettings);
+                // Append/mm1 both no-op when the graph has no SplatToFile3D
+                // (video/preview utilities), so only poll for a GLB when one
+                // was actually hooked up.
+                bool glbExpected = exportGlb && !string.IsNullOrEmpty(glbName) &&
+                    built.PromptJson != null &&
+                    built.PromptJson.IndexOf("SplatToFile3D", StringComparison.Ordinal) >= 0;
+                Log("KSampler steps=" + steps + ".");
                 Log("Workflow " + built.FormatNote + ": prompt JSON " + built.PromptJson.Length + " chars, seed=" + built.Seed + ".");
                 // Never overwrite the seed box: a "-1" there must stay "-1"
                 // so the next run randomizes again. The used seed is in the
@@ -1217,7 +1683,7 @@ namespace MeesaMultisMaker
                 _activePreviewSocket = previewSocket;
                 previewSocket = null;
                 if (string.IsNullOrEmpty(promptId)) throw new Exception("Server did not return a prompt_id.");
-                Log("Queued, prompt_id=" + promptId + ". Waiting for .ply (this takes minutes)...");
+                Log("Queued, prompt_id=" + promptId + ". Waiting for output (this takes minutes)...");
 
                 var start = DateTime.Now;
                 string foundName = null;
@@ -1230,8 +1696,15 @@ namespace MeesaMultisMaker
                     string hist = await _comfy.GetHistoryJson(promptId);
                     bool hasEntry = hist.Contains(promptId);
 
-                    var files = ComfyUIClient.ScanHistoryForFiles(hist, new string[] { ".ply" });
-                    if (files.Count > 0) { found = files[0]; break; }
+                    // Per-workflow outputs, first extension with hits wins
+                    // (.ply for core, .glb/.fbx for rig/paint-over, .mp4 for
+                    // video, .png for part/preview utilities).
+                    foreach (string oe in built.Entry.OutputExts)
+                    {
+                        var hits = ComfyUIClient.ScanHistoryForFiles(hist, new string[] { oe });
+                        if (hits.Count > 0) { found = hits[0]; break; }
+                    }
+                    if (found != null) break;
 
                     // Show the Flux reference image (preview nodes) live in
                     // the viewport corner while the 3D bakes.
@@ -1297,20 +1770,27 @@ namespace MeesaMultisMaker
                                 "Re-queue with Generate; do not restart the server mid-run.");
                     }
 
-                    if (elapsed.TotalMinutes > 30) throw new Exception("Timed out waiting for .ply after 30 min.");
+                    if (elapsed.TotalMinutes > 30) throw new Exception("Timed out waiting for output after 30 min.");
                     await Task.Delay(2000, token);
                 }
                 token.ThrowIfCancellationRequested();
                 if (found == null) { SetStatus("Cancelled.", Color.Orange); return; }
                 foundName = found.Filename;
-                Log("Got 3D output: " + foundName + " (subfolder='" + found.Subfolder + "', type='" + found.Type + "').");
+                Log("Got output: " + foundName + " (subfolder='" + found.Subfolder + "', type='" + found.Type + "').");
 
-                SetStatus("Downloading .ply...", HolographicTheme.BlueAccent);
+                string foundExt = string.Empty;
+                try { foundExt = Path.GetExtension(foundName); }
+                catch { }
+                if (foundExt == null) foundExt = string.Empty;
+                foundExt = foundExt.ToLowerInvariant();
+                if (foundExt.Length == 0) foundExt = ".ply";
+
+                SetStatus("Downloading " + foundExt + "...", HolographicTheme.BlueAccent);
                 byte[] plyBytes = await _comfy.DownloadFile(found);
-                if (plyBytes == null || plyBytes.Length == 0) throw new Exception("Downloaded .ply is empty.");
+                if (plyBytes == null || plyBytes.Length == 0) throw new Exception("Downloaded " + foundExt + " is empty.");
                 string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "MeesaMultisMaker", "3D");
                 Directory.CreateDirectory(dir);
-                string safe = string.Format("multismaker_{0:yyyyMMdd_HHmmss}.ply", DateTime.Now);
+                string safe = string.Format("multismaker_{0:yyyyMMdd_HHmmss}{1}", DateTime.Now, foundExt);
                 string localPath = Path.Combine(dir, safe);
                 File.WriteAllBytes(localPath, plyBytes);
                 Log(string.Format("Saved {0:0.0} MB to {1}", plyBytes.Length / 1048576.0, localPath));
@@ -1339,11 +1819,49 @@ namespace MeesaMultisMaker
                         "Check antivirus quarantine, OneDrive sync, disk space and folder permissions.",
                         plyBytes.Length, localPath));
 
-                SafeInvoke(() =>
+                if (IsVideoExt(foundExt))
                 {
-                    try { LoadModel(localPath); HideRef(); }
-                    catch (Exception ex) { Log("Load failed: " + ex.Message); SetStatus("Load failed.", Color.Red); }
-                });
+                    // Rig turntables / TripoSplat video: not loadable, kept as file.
+                    Log("Video output saved (not loaded as a model): " + localPath);
+                    SafeInvoke(() => HideRef());
+                }
+                else if (IsImageExt(foundExt))
+                {
+                    // Part/preview utilities: show the result in the corner.
+                    SafeInvoke(() =>
+                    {
+                        try
+                        {
+                            using (var ms = new MemoryStream(plyBytes))
+                            {
+                                Bitmap prevBmp = new Bitmap(ms);
+                                ShowRefImage(prevBmp);
+                            }
+                            Log("Preview output saved: " + localPath + " (shown in the viewport corner).");
+                        }
+                        catch (Exception ex) { Log("Preview show failed: " + ex.Message); }
+                    });
+                }
+                else
+                {
+                    SafeInvoke(() =>
+                    {
+                        try { LoadModel(localPath); HideRef(); }
+                        catch (Exception ex) { Log("Load failed: " + ex.Message); SetStatus("Load failed.", Color.Red); }
+                    });
+                }
+
+                // Optional extra deliverable: the injected JarJarSplatToMesh
+                // node bakes after SplatToFile3D, so the GLB can land after
+                // the PLY. Best-effort only: a missing/slow GLB must never
+                // turn the already-saved PLY into a failed run.
+                if (glbExpected)
+                {
+                    try { await TryFetchGlbAsync(glbName, promptId, glbSubfolder, token); }
+                    catch (OperationCanceledException) { Log("GLB export cancelled; the PLY result is saved."); }
+                    catch (Exception ex) { Log("GLB export failed (non-fatal, PLY is saved): " + ex.Message); }
+                }
+
                 SetStatus("Done.", Color.Green);
                 succeeded = true;
             }
@@ -1354,6 +1872,7 @@ namespace MeesaMultisMaker
                 SafeInvoke(() =>
                 {
                     generateButton.Enabled = true;
+                    if (exportGlbCheckBox != null) exportGlbCheckBox.Enabled = true;
                     cancelButton.Enabled = false;
                     progressBar.Style = ProgressBarStyle.Blocks;
                     progressBar.Visible = false;
@@ -1434,6 +1953,212 @@ namespace MeesaMultisMaker
                         SafeInvoke(() => GenerateButton_Click(generateButton, EventArgs.Empty));
                 }
             }
+        }
+
+        /// <summary>
+        /// Best-effort fetch of the textured GLB that the mm1 builder /
+        /// GlbExportPatch appended to this run's graph. The PLY is the
+        /// primary deliverable: every failure here is logged and swallowed
+        /// (the caller keeps the run as a success). Returns the saved local
+        /// path, or null.
+        /// </summary>
+        /// <param name="subfolder">"3d" when the run wrote the GLB to the
+        /// resolved server output folder; empty keeps the legacy /view root
+        /// lookup (old "./output" graphs).</param>
+        private async Task<string> TryFetchGlbAsync(string glbName, string promptId,
+            string subfolder, CancellationToken token)
+        {
+            string serverName = GlbExportPatch.ExpectedFileName(glbName);
+            var req = new ComfyUIClient.OutputImage
+            {
+                Filename = serverName,
+                Subfolder = subfolder ?? string.Empty,
+                Type = "output"
+            };
+            var start = DateTime.Now;
+            bool promptDone = false;
+            byte[] bytes = null;
+            // JarJarSplatToMesh (Poisson + texture bake) runs after
+            // SplatToFile3D, so the file can appear well after the PLY.
+            // Poll /view, but stop as soon as the whole prompt is finished
+            // (history "completed": true) so a missing node never stalls us.
+            while (!token.IsCancellationRequested)
+            {
+                try { bytes = await _comfy.DownloadFile(req); }
+                catch { bytes = null; }
+                if (bytes != null && bytes.Length > 0) break;
+                if (promptDone) break;
+                if ((DateTime.Now - start).TotalMinutes > 5) break;
+                try { await Task.Delay(2000, token); }
+                catch (OperationCanceledException) { return null; }
+                try
+                {
+                    string hist = await _comfy.GetHistoryJson(promptId);
+                    promptDone = !string.IsNullOrEmpty(hist) &&
+                        (hist.Contains("\"completed\":true") || hist.Contains("\"completed\": true"));
+                }
+                catch { }
+            }
+
+            if (bytes == null || bytes.Length == 0)
+            {
+                if (token.IsCancellationRequested)
+                {
+                    Log("GLB export cancelled; the PLY result is saved.");
+                    return null;
+                }
+                string baseUrl = string.Empty;
+                try { if (comfyUrlTextBox != null) baseUrl = comfyUrlTextBox.Text.Trim().TrimEnd('/'); }
+                catch { }
+                Log("GLB export: server never returned '" + serverName + "' after " +
+                    ((int)(DateTime.Now - start).TotalSeconds) + "s. The PLY run succeeded. " +
+                    "The GLB node writes into the ComfyUI output folder on the server" +
+                    (string.IsNullOrEmpty(subfolder)
+                        ? string.Empty
+                        : " (subfolder '" + subfolder + "'; the folder resolution may be wrong)") +
+                    (baseUrl.Length > 0 ? " [" + baseUrl + "]" : string.Empty) +
+                    "; if it is missing there, the server likely runs an older node pack that ignores the GLB fields (the file name may also differ).");
+                return null;
+            }
+
+            try
+            {
+                string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
+                    "MeesaMultisMaker", "3D");
+                Directory.CreateDirectory(dir);
+                string localPath = Path.Combine(dir,
+                    string.Format("multismaker_{0:yyyyMMdd_HHmmss}.glb", DateTime.Now));
+                File.WriteAllBytes(localPath, bytes);
+                if (!File.Exists(localPath))
+                    throw new IOException("file is not readable after writing: " + localPath);
+                Log(string.Format("Saved GLB {0:0.0} MB to {1}", bytes.Length / 1048576.0, localPath));
+                SafeInvoke(() =>
+                {
+                    try
+                    {
+                        LoadModel(localPath);
+                        HideRef();
+                        Log("GLB loaded in the viewport (textured mesh).");
+                    }
+                    catch (Exception ex)
+                    {
+                        Log("GLB load failed: " + ex.Message +
+                            " (the .glb file is saved and can be opened via Open local 3D model).");
+                    }
+                });
+                return localPath;
+            }
+            catch (Exception ex)
+            {
+                Log("GLB export: downloading succeeded but saving failed (non-fatal): " + ex.Message);
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// Absolute server-side folder that /view serves as the output root,
+        /// forward-slashed, or "" when unknown. Resolution order:
+        /// (1) AppConfig.ComfyUIOutputDir when it exists;
+        /// (2) a local ComfyUI install found by ComfySamInstaller
+        ///     (root + "output", verified);
+        /// (3) the running server's /internal/folder_paths (any reported path
+        ///     whose last segment is "output").
+        /// The GLB is written to &lt;dir&gt;/3d, fetched back as subfolder "3d".
+        /// </summary>
+        private async Task<string> ResolveServerOutputDirAsync(CancellationToken token)
+        {
+            try
+            {
+                string cfg = AppConfig.Instance.ComfyUIOutputDir;
+                if (!string.IsNullOrWhiteSpace(cfg))
+                {
+                    string dir = cfg.Trim().TrimEnd('\\', '/');
+                    if (Directory.Exists(dir))
+                    {
+                        Log("GLB export: using configured ComfyUI output folder " + dir + ".");
+                        return ServerPath(dir);
+                    }
+                    Log("GLB export: configured ComfyUI output folder '" + dir +
+                        "' does not exist; auto-detecting.");
+                }
+            }
+            catch { }
+
+            try
+            {
+                string dir = ComfySamInstaller.ResolveServerOutputDir();
+                if (!string.IsNullOrEmpty(dir))
+                {
+                    Log("GLB export: detected local ComfyUI output folder " + dir + ".");
+                    return ServerPath(dir);
+                }
+            }
+            catch { }
+
+            try
+            {
+                string baseUrl = _comfy != null ? _comfy.BaseUrl : AppConfig.ResolveComfyUrl(null);
+                using (var http = new HttpClient())
+                {
+                    http.Timeout = TimeSpan.FromSeconds(3);
+                    using (var r = await http.GetAsync(baseUrl + "/internal/folder_paths", token))
+                    {
+                        if (r.IsSuccessStatusCode)
+                        {
+                            string body = await r.Content.ReadAsStringAsync();
+                            string dir = FindOutputPathInFolderPaths(body);
+                            if (!string.IsNullOrEmpty(dir))
+                            {
+                                Log("GLB export: server reported output folder " + dir + ".");
+                                return ServerPath(dir);
+                            }
+                        }
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+            catch (Exception ex)
+            {
+                Log("GLB export: /internal/folder_paths probe failed: " + ex.Message);
+            }
+
+            Log("GLB export: server output folder unknown; using './output' (resolves to the " +
+                "ComfyUI process CWD and may not be fetchable via /view).");
+            return string.Empty;
+        }
+
+        /// <summary>Windows folder -> forward-slash server path (no trailing slash).</summary>
+        private static string ServerPath(string dir)
+        {
+            return (dir ?? string.Empty).Trim().Replace('\\', '/').TrimEnd('/');
+        }
+
+        /// <summary>
+        /// Tolerant scan of ComfyUI's /internal/folder_paths JSON: returns the
+        /// first absolute Windows path whose final segment is "output" and
+        /// which exists on this machine. Works whether the endpoint exposes an
+        /// "output" key or only model folders (some versions do).
+        /// </summary>
+        private static string FindOutputPathInFolderPaths(string json)
+        {
+            if (string.IsNullOrEmpty(json)) return null;
+            try
+            {
+                foreach (Match m in Regex.Matches(json, @"[A-Za-z]:[\\/][^""]*"))
+                {
+                    // JSON doubles the backslashes; undo that before probing.
+                    string raw = m.Value.Replace("\\\\", "\\").Trim().TrimEnd('\\', '/');
+                    if (raw.Length == 0) continue;
+                    string leaf = string.Empty;
+                    try { leaf = Path.GetFileName(raw); }
+                    catch { }
+                    if (!string.Equals(leaf, "output", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    if (Directory.Exists(raw)) return raw;
+                }
+            }
+            catch { }
+            return null;
         }
 
         #endregion

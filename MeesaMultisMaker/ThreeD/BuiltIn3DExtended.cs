@@ -2349,23 +2349,25 @@ namespace MeesaMultisMaker.ThreeD
             "  },\n" +
             "  \"100\": {\n" +
             "    \"inputs\": {\n" +
+            "      \"file_path\": \"\",\n" +
             "      \"model_3d\": [\"92\", 0],\n" +
-            "      \"file_path\": \"" + "glb" + "\",\n" +
             "      \"format\": \"" + ExtendedJson.Escape(DEFAULT_MESH_FORMAT) + "\",\n" +
             "      \"output_folder\": \"" + ExtendedJson.Escape(DEFAULT_MESH_FOLDER) + "\",\n" +
-            "      \"filename\": \"" + "" + "\",\n" +
+            "      \"filename\": \"\",\n" +
             "      \"opacity_cutoff\": 0.05,\n" +
             "      \"poisson_depth\": 12,\n" +
             "      \"max_points\": 100000,\n" +
             "      \"rotate_x\": 0,\n" +
             "      \"rotate_y\": 0,\n" +
-            "      \"rotate_z\": true,\n" +
-            "      \"decimate_enable\": 10000,\n" +
+            "      \"rotate_z\": 0,\n" +
+            "      \"decimate_enable\": false,\n" +
             "      \"target_faces\": 50000,\n" +
             "      \"preserve_topology\": true,\n" +
             "      \"quality_threshold\": 0.3,\n" +
             "      \"bake_texture\": true,\n" +
-            "      \"texture_size\": 2048\n" +
+            "      \"texture_size\": 2048,\n" +
+            "      \"flip_faces\": false,\n" +
+            "      \"poisson_max_faces\": 80000\n" +
             "    },\n" +
             "    \"class_type\": \"JarJarSplatToMesh\"\n" +
             "  },\n" +

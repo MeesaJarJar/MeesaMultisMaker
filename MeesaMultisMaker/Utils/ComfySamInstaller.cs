@@ -416,13 +416,7 @@ namespace MeesaMultisMaker.Utils
             }
             catch { }
 
-            tried.Add(@"D:\ComfyUIPortable\ComfyUI");
-            tried.Add(@"D:\PixalComfy\ComfyUI");
-            try { tried.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "ComfyUI")); }
-            catch { }
-            try { tried.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "ComfyUI")); }
-            catch { }
-            tried.Add(@"C:\ComfyUI");
+            AddLocalRootCandidates(tried);
 
             foreach (string c in tried)
             {
@@ -434,6 +428,63 @@ namespace MeesaMultisMaker.Utils
                 catch { }
             }
             return null;
+        }
+
+        /// <summary>
+        /// Known local ComfyUI install roots, in probe order (no network I/O).
+        /// Shared by <see cref="ResolveServerRootAsync"/> and the synchronous
+        /// callers that only need the output folder.
+        /// </summary>
+        public static List<string> LocalRootCandidates()
+        {
+            var tried = new List<string>();
+            AddLocalRootCandidates(tried);
+            return tried;
+        }
+
+        /// <summary>
+        /// First known local install root holding main.py and/or custom_nodes;
+        /// null when none matches. Synchronous, folder checks only (no HTTP).
+        /// </summary>
+        public static string ResolveLocalServerRoot()
+        {
+            foreach (string c in LocalRootCandidates())
+            {
+                try
+                {
+                    if (IsServerRoot(c)) return c;
+                }
+                catch { }
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// Absolute output folder of the local ComfyUI install
+        /// (&lt;root&gt;\output) when one is found on this machine, else null.
+        /// Synchronous: for callers that must know where /view will look.
+        /// </summary>
+        public static string ResolveServerOutputDir()
+        {
+            string root = ResolveLocalServerRoot();
+            if (string.IsNullOrEmpty(root)) return null;
+            try
+            {
+                string output = Path.Combine(root, "output");
+                return Directory.Exists(output) ? output : null;
+            }
+            catch { return null; }
+        }
+
+        private static void AddLocalRootCandidates(List<string> tried)
+        {
+            tried.Add(@"D:\ComfyUIPortable\ComfyUI");
+            tried.Add(@"D:\PixalComfy\ComfyUI");
+            try { tried.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "ComfyUI")); }
+            catch { }
+            try { tried.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "ComfyUI")); }
+            catch { }
+            tried.Add(@"C:\ComfyUI");
         }
 
         private static bool IsServerRoot(string dir)

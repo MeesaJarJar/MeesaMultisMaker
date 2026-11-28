@@ -7,6 +7,7 @@ using System.Drawing.Imaging;
 using System.IO;
 using System.Net.Http;
 using System.Runtime.Serialization;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -1847,15 +1848,8 @@ namespace MeesaMultisMaker
                         return;
                     }
                 }
-                _samStatusLabel.Text = "Found " + loader + ".";
-                Log("AI select: found loader " + loader + " - full auto-wire needs its checkpoint name. " +
-                    "Tell me which SAM pack + weights you use and I will wire it end to end. Mask import works meanwhile.");
-                MessageBox.Show(this,
-                    "Found '" + loader + "' on the server.\n\n" +
-                    "Full one-click wiring needs the checkpoint filename for your SAM weights - " +
-                    "tell me which SAM pack + weights file you use and it will be wired end to end.\n\n" +
-                    "Meanwhile, 'Load mask' covers the same selection path.",
-                    "3D Editor", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                _samStatusLabel.Text = "Found " + loader + ". Segmenting...";
+                await RunSamSegmentationAsync(serverName, loader);
             }
             catch (Exception ex)
             {
@@ -1863,6 +1857,305 @@ namespace MeesaMultisMaker
                 Log("AI select failed: " + ex.Message);
             }
         }
+
+        #region SAM auto-wire (checkpoint + segmentation graph)
+
+        /// <summary>Raw /object_info JSON for one node class, or the full
+        /// registry when nodeClass is null. Empty on any failure.</summary>
+        private async Task<string> GetObjectInfoAsync(string nodeClass)
+        {
+            try
+            {
+                using (var http = new HttpClient())
+                {
+                    http.Timeout = TimeSpan.FromSeconds(30);
+                    string baseUrl = comfyUrlTextBox.Text.Trim().TrimEnd('/');
+                    string url = nodeClass == null
+                        ? baseUrl + "/object_info"
+                        : baseUrl + "/object_info/" + nodeClass;
+                    var r = await http.GetAsync(url);
+                    if (!r.IsSuccessStatusCode) return string.Empty;
+                    return await r.Content.ReadAsStringAsync() ?? string.Empty;
+                }
+            }
+            catch { return string.Empty; }
+        }
+
+        private static string EscSam(string v)
+        {
+            if (v == null) return string.Empty;
+            return v.Replace("\\", "\\\\").Replace("\"", "\\\"");
+        }
+
+        /// <summary>
+        /// Resolve the SAM checkpoint filename: the installer's ViT-B file
+        /// when the loader offers it, else the loader's first weights option,
+        /// else the installer constant. Detect -&gt; install -&gt; re-probe lands
+        /// here with a live loader, so the filename is verified, not guessed.
+        /// </summary>
+        private async Task<string> ResolveSamCheckpointAsync(string loaderClass)
+        {
+            string want = ComfySamInstaller.SamVitBFileName;
+            try
+            {
+                string blob = await GetObjectInfoAsync(loaderClass);
+                if (!string.IsNullOrEmpty(blob))
+                {
+                    var opts = new List<string>();
+                    var rx = new Regex("([\"'])([^\"']+\\.(?:pth|safetensors|pt|bin))\\1", RegexOptions.IgnoreCase);
+                    foreach (Match m in rx.Matches(blob))
+                    {
+                        string f = m.Groups[2].Value;
+                        if (f.Length > 0 && !opts.Contains(f)) opts.Add(f);
+                    }
+                    foreach (string f in opts)
+                    {
+                        string just = f;
+                        try { just = Path.GetFileName(f); }
+                        catch { }
+                        if (string.Equals(just, want, StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(f, want, StringComparison.OrdinalIgnoreCase))
+                            return just;
+                    }
+                    if (opts.Count > 0)
+                    {
+                        string first = opts[0];
+                        try { first = Path.GetFileName(first); }
+                        catch { }
+                        Log("AI select: loader offers " + opts.Count + " weights file(s); using '" + first + "'.");
+                        return first;
+                    }
+                }
+            }
+            catch { }
+            Log("AI select: using installer checkpoint '" + want + "'.");
+            return want;
+        }
+
+        private async Task<string> SamLoaderOutputTypeAsync(string loaderClass)
+        {
+            try
+            {
+                string blob = await GetObjectInfoAsync(loaderClass);
+                var rxOut = new Regex("\"output\"\\s*:\\s*\\[\\s*\"([A-Za-z_][\\w]*)\"", RegexOptions.Compiled);
+                Match m = rxOut.Match(blob ?? string.Empty);
+                if (m.Success) return m.Groups[1].Value;
+            }
+            catch { }
+            return "SAM_MODEL";
+        }
+
+        private sealed class SamSegPlan
+        {
+            public string SegClass;
+            public string ImageInput;
+            public string ModelInput; // null when self-contained (model_name combo on the node)
+            public int ImageOutputIndex = -1; // first IMAGE output, else -1 (previews only)
+            public bool SelfContained;
+        }
+
+        /// <summary>
+        /// Find a segmentation node: any sam-flavored class exposing an IMAGE
+        /// input, wired either to the loader's output type or to its own
+        /// model_name combo. Runtime discovery, so pack renames don't strand
+        /// the button - the chosen mapping is logged.
+        /// </summary>
+        private async Task<SamSegPlan> DiscoverSamSegmenterAsync(string loaderClass, string loaderOutputType)
+        {
+            var ordered = new List<string>();
+            try
+            {
+                string full = await GetObjectInfoAsync(null);
+                if (!string.IsNullOrEmpty(full))
+                {
+                    var rxCls = new Regex("\"([A-Za-z0-9_]+)\"\\s*:\\s*\\{\\s*\"input\"", RegexOptions.Compiled);
+                    foreach (Match m in rxCls.Matches(full))
+                    {
+                        string cls = m.Groups[1].Value;
+                        if (cls.IndexOf("sam", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                        if (!ordered.Contains(cls)) ordered.Add(cls);
+                    }
+                }
+            }
+            catch { }
+            string[] preferred = new string[]
+            {
+                "SamAutomaticMaskGenerator", "SAMAutomaticMaskGenerator",
+                "SamMaskGenerator", "SAMMaskGenerator", "Sam2AutomaticMaskGenerator"
+            };
+            var cands = new List<string>(preferred);
+            foreach (string c in ordered)
+                if (!cands.Contains(c)) cands.Add(c);
+            if (!string.IsNullOrEmpty(loaderClass) && !cands.Contains(loaderClass))
+                cands.Add(loaderClass);
+            foreach (string cls in cands)
+            {
+                try
+                {
+                    string blob = await GetObjectInfoAsync(cls);
+                    if (string.IsNullOrEmpty(blob) || blob.IndexOf("\"" + cls + "\"", StringComparison.Ordinal) < 0)
+                        continue;
+                    var pairs = new List<string[]>();
+                    var rxIn = new Regex("\"([A-Za-z_][\\w]*)\"\\s*:\\s*\\[\\s*\"([A-Za-z_][\\w]*)\"", RegexOptions.Compiled);
+                    foreach (Match m in rxIn.Matches(blob))
+                        pairs.Add(new string[] { m.Groups[1].Value, m.Groups[2].Value });
+                    string imgIn = null, modIn = null;
+                    foreach (string[] p in pairs)
+                    {
+                        if (imgIn == null && p[1] == "IMAGE") imgIn = p[0];
+                        if (modIn == null && !string.IsNullOrEmpty(loaderOutputType) && p[1] == loaderOutputType) modIn = p[0];
+                    }
+                    if (modIn == null)
+                        foreach (string[] p in pairs)
+                            if (p[1].IndexOf("SAM", StringComparison.OrdinalIgnoreCase) >= 0) { modIn = p[0]; break; }
+                    if (imgIn == null) continue;
+                    bool selfOk = blob.IndexOf("model_name", StringComparison.Ordinal) >= 0;
+                    if (modIn == null && !selfOk) continue; // image-only node we cannot feed
+                    int imgOut = -1;
+                    try
+                    {
+                        var rxOut = new Regex("\"output\"\\s*:\\s*\\[([^\\]]*)\\]", RegexOptions.Compiled);
+                        Match mo = rxOut.Match(blob);
+                        if (mo.Success)
+                        {
+                            var rxQ = new Regex("\"([A-Za-z_][\\w]*)\"", RegexOptions.Compiled);
+                            int idx = 0;
+                            foreach (Match q in rxQ.Matches(mo.Groups[1].Value))
+                            {
+                                if (q.Groups[1].Value == "IMAGE" && imgOut < 0) imgOut = idx;
+                                idx++;
+                            }
+                        }
+                    }
+                    catch { }
+                    var plan = new SamSegPlan
+                    {
+                        SegClass = cls,
+                        ImageInput = imgIn,
+                        ModelInput = modIn,
+                        ImageOutputIndex = imgOut,
+                        SelfContained = modIn == null
+                    };
+                    Log("AI select: segmenter '" + cls + "' (image='" + imgIn + "'" +
+                        (modIn != null ? ", model='" + modIn + "'" : ", self-contained weights") +
+                        (imgOut >= 0 ? ", image-out=" + imgOut : ", previews only") + ").");
+                    return plan;
+                }
+                catch { }
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// End-to-end AI Select: the checkpoint filename comes from the
+        /// installer (verified against the loader's own options), the
+        /// segmentation node is discovered at runtime, the current view is
+        /// segmented on the server, and the first mask image lands in the
+        /// shared mask path. Load mask stays as the offline fallback.
+        /// </summary>
+        private async Task RunSamSegmentationAsync(string serverImage, string loaderClass)
+        {
+            string loaderBlob = await GetObjectInfoAsync(loaderClass);
+            bool loaderTakesWeights = !string.IsNullOrEmpty(loaderBlob)
+                && loaderBlob.IndexOf("model_name", StringComparison.Ordinal) >= 0;
+            string checkpoint = await ResolveSamCheckpointAsync(loaderClass);
+            string loaderOut = await SamLoaderOutputTypeAsync(loaderClass);
+            SamSegPlan plan = await DiscoverSamSegmenterAsync(loaderClass, loaderOut);
+            if (plan == null)
+                throw new Exception("No SAM segmentation node found on the server (probed sam-flavored nodes for an IMAGE input). " +
+                    "Install a fuller SAM pack or use 'Load mask' instead.");
+
+            string graph;
+            if (plan.SelfContained && string.Equals(plan.SegClass, loaderClass, StringComparison.Ordinal))
+            {
+                // Single node loads its own weights and segments.
+                graph = "{"
+                    + "\"30\": {\"inputs\": {\"" + EscSam(plan.ImageInput) + "\": [\"10\", 0]"
+                    + (loaderTakesWeights ? ", \"model_name\": \"" + EscSam(checkpoint) + "\"" : "")
+                    + "}, \"class_type\": \"" + EscSam(plan.SegClass) + "\"},"
+                    + "\"10\": {\"inputs\": {\"image\": \"" + EscSam(serverImage) + "\"}, \"class_type\": \"LoadImage\"}"
+                    + (plan.ImageOutputIndex >= 0
+                        ? ", \"40\": {\"inputs\": {\"images\": [\"30\", " + plan.ImageOutputIndex + "]}, \"class_type\": \"SaveImage\"}"
+                        : "")
+                    + "}";
+            }
+            else
+            {
+                graph = "{"
+                    + "\"10\": {\"inputs\": {\"image\": \"" + EscSam(serverImage) + "\"}, \"class_type\": \"LoadImage\"},"
+                    + "\"20\": {\"inputs\": {"
+                    + (loaderTakesWeights ? "\"model_name\": \"" + EscSam(checkpoint) + "\"" : "")
+                    + "}, \"class_type\": \"" + EscSam(loaderClass) + "\"},"
+                    + "\"30\": {\"inputs\": {\"" + EscSam(plan.ImageInput) + "\": [\"10\", 0]"
+                    + (plan.ModelInput != null ? ", \"" + EscSam(plan.ModelInput) + "\": [\"20\", 0]" : "")
+                    + ((plan.ModelInput == null && loaderTakesWeights) ? ", \"model_name\": \"" + EscSam(checkpoint) + "\"" : "")
+                    + "}, \"class_type\": \"" + EscSam(plan.SegClass) + "\"}"
+                    + (plan.ImageOutputIndex >= 0
+                        ? ", \"40\": {\"inputs\": {\"images\": [\"30\", " + plan.ImageOutputIndex + "]}, \"class_type\": \"SaveImage\"}"
+                        : "")
+                    + "}";
+            }
+            Log("AI select: queueing segmentation (" + plan.SegClass + " <- " + loaderClass + ":" + checkpoint + ").");
+            if (_comfy == null) _comfy = new ComfyUI.ComfyUIClient(comfyUrlTextBox.Text.Trim());
+            string promptId = await _comfy.QueuePrompt(graph, Guid.NewGuid().ToString());
+            if (string.IsNullOrEmpty(promptId)) throw new Exception("Server did not return a prompt_id.");
+
+            string[] imgExts = new string[] { ".png", ".jpg", ".jpeg", ".webp" };
+            ComfyUI.ComfyUIClient.OutputImage found = null;
+            var start = DateTime.Now;
+            while (true)
+            {
+                string hist = await _comfy.GetHistoryJson(promptId);
+                var files = ComfyUI.ComfyUIClient.ScanHistoryForFiles(hist, imgExts);
+                if (files.Count > 0) { found = files[0]; break; }
+                if (!string.IsNullOrEmpty(hist) && hist.Contains(promptId)
+                    && (hist.Contains("\"completed\":false") || hist.Contains("\"completed\": false")))
+                    throw new Exception("ComfyUI execution failed. See server log for node errors.");
+                if ((DateTime.Now - start).TotalMinutes > 6)
+                    throw new Exception("Timed out waiting for the SAM mask (6 min). Use 'Load mask' instead.");
+                _samStatusLabel.Text = "Segmenting...";
+                await Task.Delay(2000);
+            }
+            _samStatusLabel.Text = "Downloading mask...";
+            byte[] bytes = await _comfy.DownloadFile(found);
+            if (bytes == null || bytes.Length == 0) throw new Exception("Downloaded mask is empty.");
+            using (var ms = new MemoryStream(bytes))
+            using (var dl = new Bitmap(ms))
+            using (var mask = new Bitmap(dl))
+            {
+                ApplySamBitmap(mask, "SAM");
+            }
+            _samStatusLabel.Text = "Selected.";
+            Log("AI select: SAM mask applied (white = selected).");
+        }
+
+        /// <summary>
+        /// Shared mask-to-selection path: MaskImport_Click (Load mask
+        /// fallback) and the SAM auto-wire both land here.
+        /// </summary>
+        private void ApplySamBitmap(Bitmap mask, string source)
+        {
+            if (mask == null) return;
+            if (!EnsureSel() || _model == null) return;
+            bool uo = UoMode();
+            float pitch = (float)pitchNumeric.Value;
+            int w, h;
+            double fit, cx, cy;
+            ViewportCam(out w, out h, out fit, out cx, out cy);
+            float rx, ry, rz;
+            RotVals(out rx, out ry, out rz);
+            float sx, sy, sz;
+            ScaleVals(out sx, out sy, out sz);
+            double[] robj = SplatRenderer.ScaledMatrix(
+                SplatRenderer.ObjectMatrix(rx, ry, rz), sx, sy, sz);
+            float tol = SplatOps.EstimateSpacing(_model) * 3f;
+            int n = SplatSelect.FromMask(_model, _sel, mask, _yaw, pitch, uo, robj,
+                zoomTrackBar.Value / 100f, w, h, tol, SubtractMode());
+            Log("Mask select (" + source + "): " + Math.Abs(n) + (SubtractMode() ? " removed." : " added (front surface only)."));
+            SelectionChanged();
+        }
+
+        #endregion
 
         /// <summary>
         /// "Install SAM" button: runs the one-click installer with no model
@@ -2011,24 +2304,8 @@ namespace MeesaMultisMaker
                             mask = new Bitmap(src);
                     }
                     catch (Exception ex) { Log("Mask load failed: " + ex.Message); return; }
-                    bool uo = UoMode();
-                    float pitch = (float)pitchNumeric.Value;
-                    int w, h;
-                    double fit, cx, cy;
-                    ViewportCam(out w, out h, out fit, out cx, out cy);
-                    float rx, ry, rz;
-                    RotVals(out rx, out ry, out rz);
-                    float sx, sy, sz;
-                    ScaleVals(out sx, out sy, out sz);
-                    double[] robj = SplatRenderer.ScaledMatrix(
-                        SplatRenderer.ObjectMatrix(rx, ry, rz), sx, sy, sz);
-                    float tol = SplatOps.EstimateSpacing(_model) * 3f;
-                    int n;
                     using (mask)
-                        n = SplatSelect.FromMask(_model, _sel, mask, _yaw, pitch, uo, robj,
-                            zoomTrackBar.Value / 100f, w, h, tol, SubtractMode());
-                    Log("Mask select: " + Math.Abs(n) + (SubtractMode() ? " removed." : " added (front surface only)."));
-                    SelectionChanged();
+                        ApplySamBitmap(mask, "mask file");
                 }
                 catch (Exception ex) { Log("Mask select failed: " + ex.Message); }
             }
