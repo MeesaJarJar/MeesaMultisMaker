@@ -121,6 +121,21 @@ namespace MeesaMultisMaker
                 // never mutates PlacedObject.Image (overlay disposed after draw).
                 Image paintImage = obj.Image;
                 Bitmap maskOverlay = null;
+
+                // Slice Tool: the object being sliced is painted at 75% opacity
+                // so the isometric grid and cyan tile highlights beneath it stay
+                // visible. Paint-time only; per-object attrs disposed in the
+                // finally below.
+                bool fadeSliceTarget = isSliceMode && ReferenceEquals(obj, sliceTarget);
+                ImageAttributes sliceFadeAttrs = null;
+                if (fadeSliceTarget)
+                {
+                    var cm = new ColorMatrix();
+                    cm.Matrix33 = 0.75f;
+                    sliceFadeAttrs = new ImageAttributes();
+                    sliceFadeAttrs.SetColorMatrix(cm, ColorMatrixFlag.Default, ColorAdjustType.Bitmap);
+                }
+
                 try
                 {
                     bool showPartialMask = IsPartialHueMaskOn();
@@ -167,7 +182,7 @@ namespace MeesaMultisMaker
                         if (obj.HasSkew)
                         {
                             // Draw with perspective/skew transform
-                            DrawSkewedImage(g, obj, drawX, drawY, w, h, paintImage);
+                            DrawSkewedImage(g, obj, drawX, drawY, w, h, paintImage, sliceFadeAttrs);
                         }
                         else if (obj.Rotation != 0f || obj.FlipHorizontal || obj.FlipVertical)
                         {
@@ -184,13 +199,19 @@ namespace MeesaMultisMaker
                             matrix.Translate(-centerX, -centerY);
                             g.Transform = matrix;
 
-                            g.DrawImage(paintImage, new RectangleF(drawX, drawY, w, h));
+                            if (sliceFadeAttrs != null)
+                                g.DrawImage(paintImage, Rectangle.Round(new RectangleF(drawX, drawY, w, h)), 0, 0, paintImage.Width, paintImage.Height, GraphicsUnit.Pixel, sliceFadeAttrs);
+                            else
+                                g.DrawImage(paintImage, new RectangleF(drawX, drawY, w, h));
                             g.Restore(savedState);
                             matrix.Dispose();
                         }
                         else
                         {
-                            g.DrawImage(paintImage, new RectangleF(drawX, drawY, w, h));
+                            if (sliceFadeAttrs != null)
+                                g.DrawImage(paintImage, Rectangle.Round(new RectangleF(drawX, drawY, w, h)), 0, 0, paintImage.Width, paintImage.Height, GraphicsUnit.Pixel, sliceFadeAttrs);
+                            else
+                                g.DrawImage(paintImage, new RectangleF(drawX, drawY, w, h));
                         }
                     }
                     catch { continue; }
@@ -198,6 +219,7 @@ namespace MeesaMultisMaker
                 finally
                 {
                     try { maskOverlay?.Dispose(); } catch { }
+                    try { sliceFadeAttrs?.Dispose(); } catch { }
                 }
 
                 // SAM Select gate overlay: cyan tint where each object's live mask
@@ -611,8 +633,10 @@ namespace MeesaMultisMaker
         /// Draw an image with skew/perspective distortion using the 4 corner points.
         /// srcImage overrides obj.Image so hue preview (paint-time swap) works
         /// through the skew path too; null falls back to obj.Image.
+        /// imageAttrs, when non-null, applies paint-time effects (e.g. Slice Tool
+        /// opacity fade) to the skewed draw only; the catch fallback stays opaque.
         /// </summary>
-        private void DrawSkewedImage(Graphics g, PlacedObject obj, float drawX, float drawY, float w, float h, Image srcImage = null)
+        private void DrawSkewedImage(Graphics g, PlacedObject obj, float drawX, float drawY, float w, float h, Image srcImage = null, ImageAttributes imageAttrs = null)
         {
             var corners = GetSkewCorners(obj, drawX, drawY, w, h);
             Image src = srcImage ?? obj.Image;
@@ -632,7 +656,10 @@ namespace MeesaMultisMaker
                 };
 
                 g.InterpolationMode = InterpolationMode.Bilinear;
-                g.DrawImage(src, destPoints);
+                if (imageAttrs != null)
+                    g.DrawImage(src, destPoints, new RectangleF(0, 0, src.Width, src.Height), GraphicsUnit.Pixel, imageAttrs);
+                else
+                    g.DrawImage(src, destPoints);
                 g.InterpolationMode = InterpolationMode.NearestNeighbor;
             }
             catch
@@ -1151,69 +1178,149 @@ namespace MeesaMultisMaker
                 return;
             }
 
+            // Pixel mapping below assumes an untransformed draw (scale is fine)
+            if (sliceTarget.Rotation != 0f || sliceTarget.FlipHorizontal || sliceTarget.FlipVertical || sliceTarget.HasSkew)
+            {
+                outputTextBox.AppendText("Slice: reset rotation/flip/skew on the object first.\r\n");
+                return;
+            }
+
             PushUndo();
 
-            // Calculate where the target is drawn on screen
+            // Where the target draws on screen, its source size, and screen px per art px
             float drawX, drawY, w, h;
             GetObjectDrawPosition(sliceTarget, out drawX, out drawY, out w, out h);
+            int imgW = sliceTarget.Image.Width;
+            int imgH = sliceTarget.Image.Height;
+            float pixScale = sliceTarget.Scale * zoom;
 
-            // Prepare transforms
-            float invScale = 1f / (sliceTarget.Scale * zoom);
+            // Read source pixels as 32bpp ARGB (convert other formats first)
+            Bitmap srcBmp = sliceTarget.Image as Bitmap;
+            Bitmap tempSrc = null;
+            if (srcBmp == null || srcBmp.PixelFormat != PixelFormat.Format32bppArgb)
+            {
+                tempSrc = new Bitmap(imgW, imgH, PixelFormat.Format32bppArgb);
+                using (var g = Graphics.FromImage(tempSrc))
+                {
+                    g.CompositingMode = CompositingMode.SourceCopy;
+                    g.DrawImage(sliceTarget.Image, new Rectangle(0, 0, imgW, imgH));
+                }
+                srcBmp = tempSrc;
+            }
+
+            int[] src = new int[imgW * imgH];
+            BitmapData srcData = null;
+            try
+            {
+                srcData = srcBmp.LockBits(new Rectangle(0, 0, imgW, imgH), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+                for (int y = 0; y < imgH; y++)
+                {
+                    Marshal.Copy(IntPtr.Add(srcData.Scan0, y * srcData.Stride), src, y * imgW, imgW);
+                }
+            }
+            finally
+            {
+                if (srcData != null) srcBmp.UnlockBits(srcData);
+            }
+
+            // Precompute every selected tile's diamond center, x-range, and whether
+            // higher selected diamonds fully cover that x-range (then it is diamond-only)
+            float halfW = (TILE_WIDTH / 2f) * zoom;
+            float halfH = (TILE_HEIGHT / 2f) * zoom;
+            var selTiles = sliceTiles.OrderBy(t => t.X + t.Y).ThenBy(t => t.X).ToList();
+            int selCount = selTiles.Count;
+            var selIsoX = new float[selCount];
+            var selIsoY = new float[selCount];
+            var selCovered = new bool[selCount];
+            for (int i = 0; i < selCount; i++)
+            {
+                selIsoX[i] = canvasOffset.X + (selTiles[i].X - selTiles[i].Y) * halfW;
+                selIsoY[i] = canvasOffset.Y + (selTiles[i].X + selTiles[i].Y) * halfH;
+            }
+            for (int i = 0; i < selCount; i++)
+            {
+                var higher = new List<PointF>();
+                for (int j = 0; j < selCount; j++)
+                {
+                    if (selIsoY[j] < selIsoY[i] - 0.01f)
+                        higher.Add(new PointF(selIsoX[j] - halfW, selIsoX[j] + halfW));
+                }
+                if (higher.Count == 0) continue;
+
+                float left = selIsoX[i] - halfW;
+                float right = selIsoX[i] + halfW;
+                float coveredUntil = left;
+                bool covered = true;
+                foreach (var iv in higher.OrderBy(p => p.X))
+                {
+                    if (iv.X > coveredUntil + 0.01f) { covered = false; break; }
+                    if (iv.Y > coveredUntil) coveredUntil = iv.Y;
+                }
+                selCovered[i] = covered && coveredUntil >= right - 0.01f;
+            }
 
             int created = 0;
-            foreach (var tile in sliceTiles.OrderBy(t => t.X + t.Y).ThenBy(t => t.X))
+            PlacedObject lastCreated = null;
+            for (int i = 0; i < selCount; i++)
             {
-                var iso = GridToIso(tile.X, tile.Y);
-                float halfW = (TILE_WIDTH / 2f) * zoom;
-                float halfH = (TILE_HEIGHT / 2f) * zoom;
+                Point tile = selTiles[i];
+                float isoX = selIsoX[i];
+                float isoY = selIsoY[i];
+                float colLeft = isoX - halfW;
+                float colRight = isoX + halfW;
 
-                // Screen-space slice rectangle: full width of diamond, from image top to tile bottom
-                float x1 = iso.X - halfW;
-                float x2 = iso.X + halfW;
-                float yTop = drawY;
-                float yBottom = iso.Y + halfH;
-                var screenRect = new RectangleF(x1, yTop, x2 - x1, yBottom - yTop);
-
-                // Transform rect into image space
-                var rectPoints = new PointF[]
-                {
-             new PointF(screenRect.Left, screenRect.Top),
-             new PointF(screenRect.Right, screenRect.Top),
-             new PointF(screenRect.Right, screenRect.Bottom),
-             new PointF(screenRect.Left, screenRect.Bottom)
-                };
-                using (var m = new Matrix())
-                {
-                    m.Translate(-drawX, -drawY);
-                    m.Scale(invScale, invScale);
-                    m.TransformPoints(rectPoints);
-                }
-
-                float minX = rectPoints.Min(p => p.X);
-                float maxX = rectPoints.Max(p => p.X);
-                float minY = rectPoints.Min(p => p.Y);
-                float maxY = rectPoints.Max(p => p.Y);
-                var clipRect = Rectangle.Round(RectangleF.FromLTRB(minX, minY, maxX, maxY));
-                var imgRect = new Rectangle(0, 0, sliceTarget.Image.Width, sliceTarget.Image.Height);
-                clipRect.Intersect(imgRect);
-                if (clipRect.Width <= 0 || clipRect.Height <= 0)
+                // Covered tiles get only their diamond; edge tiles keep the full column
+                bool diamondOnly = selCovered[i];
+                int x0 = Math.Max(0, (int)Math.Floor((colLeft - drawX) / pixScale));
+                int x1 = Math.Min(imgW, (int)Math.Ceiling((colRight - drawX) / pixScale));
+                int y0 = 0;
+                int y1 = Math.Min(imgH, (int)Math.Ceiling((isoY + halfH - drawY) / pixScale));
+                if (diamondOnly)
+                    y0 = Math.Max(0, (int)Math.Floor((isoY - halfH - drawY) / pixScale));
+                if (x1 - x0 <= 0 || y1 - y0 <= 0)
                     continue;
 
-                using (var sliceBmp = new Bitmap(clipRect.Width, clipRect.Height, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+                using (var sliceBmp = new Bitmap(x1 - x0, y1 - y0, PixelFormat.Format32bppArgb))
                 {
-                    using (var g = Graphics.FromImage(sliceBmp))
+                    int cw = sliceBmp.Width;
+                    int ch = sliceBmp.Height;
+                    int[] dst = new int[cw * ch];
+                    if (!diamondOnly)
                     {
-                        g.Clear(Color.Transparent);
-
-                        using (var path = new GraphicsPath())
+                        // Straight copy of the whole column: no masking, no skips
+                        for (int yy = 0; yy < ch; yy++)
                         {
-                            // Build clip parallelogram in slice bitmap space
-                            var localPts = rectPoints.Select(p => new PointF(p.X - clipRect.X, p.Y - clipRect.Y)).ToArray();
-                            path.AddPolygon(localPts);
-                            g.SetClip(path);
+                            Array.Copy(src, (y0 + yy) * imgW + x0, dst, yy * cw, cw);
                         }
+                    }
+                    else
+                    {
+                        // Single diamond only: no art above the tile
+                        for (int yy = 0; yy < ch; yy++)
+                        {
+                            int py = y0 + yy;
+                            float sy = drawY + (py + 0.5f) * pixScale;
+                            for (int xx = 0; xx < cw; xx++)
+                            {
+                                int px = x0 + xx;
+                                float sx = drawX + (px + 0.5f) * pixScale;
+                                if (Math.Abs(sx - isoX) / halfW + Math.Abs(sy - isoY) / halfH > 1.0f) continue;
+                                dst[yy * cw + xx] = src[py * imgW + px];
+                            }
+                        }
+                    }
 
-                        g.DrawImage(sliceTarget.Image, new Rectangle(-clipRect.X, -clipRect.Y, sliceTarget.Image.Width, sliceTarget.Image.Height));
+                    BitmapData dstData = sliceBmp.LockBits(new Rectangle(0, 0, cw, ch), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+                    try
+                    {
+                        for (int yy = 0; yy < ch; yy++)
+                        {
+                            Marshal.Copy(dst, yy * cw, IntPtr.Add(dstData.Scan0, yy * dstData.Stride), cw);
+                        }
+                    }
+                    finally
+                    {
+                        sliceBmp.UnlockBits(dstData);
                     }
 
                     // Pixel offsets to keep slice aligned to its selected tile
@@ -1222,8 +1329,8 @@ namespace MeesaMultisMaker
                     float sliceH = sliceBmp.Height * scaleVal * zoom;
 
                     // Desired draw position on screen for this slice (match original region)
-                    float desiredDrawX = drawX + clipRect.X * scaleVal * zoom;
-                    float desiredDrawY = drawY + clipRect.Y * scaleVal * zoom;
+                    float desiredDrawX = drawX + x0 * scaleVal * zoom;
+                    float desiredDrawY = drawY + y0 * scaleVal * zoom;
 
                     // Compute screen targets to solve back to pixel offsets
                     float screenXTarget = desiredDrawX + sliceW / 2f;
@@ -1259,14 +1366,32 @@ namespace MeesaMultisMaker
                     selectedObjects.Clear();
                     selectedObjects.Add(newObj);
                     selectedObject = newObj;
+                    lastCreated = newObj;
                     created++;
                 }
+            }
+
+            if (tempSrc != null) tempSrc.Dispose();
+
+            // Slices replace the target: drop the original (images are not disposed)
+            if (created > 0)
+            {
+                var original = sliceTarget;
+                placedObjects.Remove(original);
+                lockedObjects.Remove(original);
+                try { RemoveCanvasSamBucketFor(original); } catch { }
+                selectedObjects.Remove(original);
+                if (selectedObject == original) selectedObject = lastCreated;
+
+                // Compact layers
+                var reOrdered = placedObjects.OrderBy(o => o.Layer).ToList();
+                for (int i = 0; i < reOrdered.Count; i++) reOrdered[i].Layer = i;
             }
 
             RebuildLockLists();
             designPictureBox.Invalidate();
             outputTextBox.AppendText(created > 0
-                ? $"Slice created from {created} tile(s). Original left unchanged.\r\n"
+                ? $"Slice created from {created} tile(s). Original removed.\r\n"
                 : "Slice selection produced no output.\r\n");
         }
 
